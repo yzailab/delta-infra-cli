@@ -273,8 +273,15 @@ function createSpinner() {
 }
 
 function whichDeltaCli() {
+  if (isWindows) {
+    const dir = process.env.LOCALAPPDATA;
+    if (dir) {
+      const exe = path.join(dir, "Programs", "delta-cli", "delta-cli.exe");
+      if (fs.existsSync(exe)) return exe;
+    }
+  }
   try {
-    const prefix = execFileSync("npm", ["prefix", "-g"], {
+    const prefix = execCmd("npm", ["prefix", "-g"], {
       stdio: ["ignore", "pipe", "pipe"],
     }).toString().trim();
     const bin = isWindows
@@ -283,9 +290,10 @@ function whichDeltaCli() {
     if (fs.existsSync(bin)) return bin;
   } catch {}
   try {
-    const cmd = isWindows ? "where" : "which";
-    return execFileSync(cmd, ["delta-cli"], { stdio: ["ignore", "pipe", "pipe"] })
-      .toString().split("\n")[0].trim();
+    const cmd = isWindows ? "where.exe" : "which";
+    const candidates = execFileSync(cmd, ["delta-cli"], { stdio: ["ignore", "pipe", "pipe"] })
+      .toString().trim().split(/\r?\n/);
+    return isWindows ? candidates.find(file => /\.(exe|cmd)$/i.test(file)) : candidates[0];
   } catch {
     return null;
   }
@@ -546,7 +554,17 @@ async function stepAuthLogin(msg) {
   const existing = getExistingConfig();
   p.log.info(fmt(msg.step4Guide, dashboardAPIKeysUrl(existing && existing.base_url)));
   try {
-    run(deltaCli, ["auth", "login"]);
+    if (isWindows && /\.cmd$/i.test(deltaCli)) {
+      execFileSync("cmd.exe", ["/d", "/s", "/c", '""%DELTA_CLI_LOGIN_SHIM%" auth login"'], {
+        stdio: "inherit",
+        windowsVerbatimArguments: true,
+        env: { ...process.env, DELTA_CLI_LOGIN_SHIM: deltaCli },
+      });
+    } else if (isWindows) {
+      execFileSync(deltaCli, ["auth", "login"], { stdio: "inherit" });
+    } else {
+      run(deltaCli, ["auth", "login"]);
+    }
     p.log.success(msg.step4Done);
   } catch {
     p.log.warn(msg.step4Fail);

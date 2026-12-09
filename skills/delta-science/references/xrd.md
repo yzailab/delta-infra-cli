@@ -559,7 +559,7 @@ idempotency key in `--headers`:
 
 ```text
 delta-cli science invoke --tool xrd --endpoint refinement-gsasii `
-  --data '{"schema_version":1,"radiation_profile":"CuKa","refinement_pattern":{"observed_pattern":{"artifact_id":"art_<original>","sha256":"<sha256>"}},"phases":[{"phase_index":1,"name":"phase","cif":{"artifact_id":"art_<cif>","sha256":"<sha256>"}}],"wavelengths_angstrom":[1.540593,1.544414],"backends":["gsasii"],"options":{"timeout_seconds":900,"gsasii":{"workflow_mode":"gsas-report-initial-v1"}}}' `
+  --data '{"schema_version":1,"radiation_profile":"CuKa","refinement_pattern":{"observed_pattern":{"artifact_id":"art_<original>","sha256":"<sha256>"}},"phases":[{"phase_index":1,"name":"phase","cif":{"artifact_id":"art_<cif>","sha256":"<sha256>"}}],"wavelengths_angstrom":[1.540593,1.544414],"backends":["gsasii"],"options":{"timeout_seconds":900,"gsasii":{"workflow_mode":"gsas-report-initial-v1","ka2_ka1_intensity_ratio":0.45}}}' `
   --headers '{"Idempotency-Key":"<stable-unique-key>"}'
 ```
 
@@ -570,9 +570,16 @@ service schema defines its fields; do not guess nested recipe fields.
 The official scoring implementation is pinned by version
 and module SHA-256; callers cannot replace it.
 
-Report mode accepts a finite nonnegative `ka2_ka1_intensity_ratio` for doublets.
-This field is prohibited for a single wavelength. When omitted, a generic
-doublet instrument uses 0.5 and a custom instrument uses its actual ratio.
+Set an explicit doublet intensity ratio as
+`options.gsasii.ka2_ka1_intensity_ratio`. The value must be finite and
+nonnegative, and `wavelengths_angstrom` must contain two wavelengths. A
+top-level `ka2_ka1_intensity_ratio` triggers HTTP 422 (`VALIDATION_ERROR`,
+`body.ka2_ka1_intensity_ratio`) before a job ID is issued.
+
+Omit the field to use 0.5 with a generic doublet instrument or to retain the
+ratio in a custom instrument file. An explicit value, including 0.50,
+overrides the instrument ratio. Check the effective ratio in
+`data.result.results.gsasii.summary.evidence.effective_configuration.instrument.ka2_ka1_intensity_ratio`.
 
 `summary.evidence` records the selected checkpoint, input hashes, actual
 wavelengths, fitting range, native Rwp, full-pattern relative L2, original-sigma

@@ -1,5 +1,6 @@
-9fe9faf56f2152874bb01fd7ca2528c5b891f0cd08df72508e79b72675c12758  delta-cli-darwin-amd64.tar.gz
-3cd900da3d7c70296126ca5a80aa9c15701ab9fec8f7a25f592fbc751c832203  delta-cli-darwin-arm64.tar.gz
-8841124247f31ffcb25a8aabeb5ab7745ebe749fa86221454deac91a6fe53135  delta-cli-linux-amd64.tar.gz
-c054a0ed35569a2affcaa0dc88a5c1328da2ac477e36bbd69365ab517d064c67  delta-cli-linux-arm64.tar.gz
-ba08c5084821edb356fa474e14c5895de2f1bf7e65fed4e3421ff4a076ade234  delta-cli-windows-amd64.zip
+033cb4dd77328c520b636b53a3236cd2bc220bc2f55dd6b32a0d8416acfcb1c1  delta-cli-darwin-amd64.tar.gz
+02898f5f4be6b71ebf7393c3df58b2505ff19b2eb6f2c2a2888f8e2f2e8a3e67  delta-cli-darwin-arm64.tar.gz
+25967138ccb13f124652d4a33987e0f382884fa9d2f294c3b974ca1d22ee85d9  delta-cli-linux-amd64.tar.gz
+836513f295c4e9d141a701bc5c46cfe4e45c2b046b1f9197515cc0337f9528d6  delta-cli-linux-arm64.tar.gz
+4b769bd6221f332e49aa5c12dfe8b9e093477a82fd3746693a839a9cbcc9097c  delta-cli-windows-amd64.zip
+f9bfaac67b31ab9c0bff90b3a9e2112f1f0e98944f65eb682ea997ab8d716a3c  delta-cli-windows-arm64.zip

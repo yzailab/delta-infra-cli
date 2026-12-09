@@ -27,10 +27,9 @@ endpoint is a single tool call (no workflow endpoints exist).
   `delta-cli science list` and `delta-cli science endpoints list protein_tools`.
   Never create fields, enum values or branches beyond the required combinations from memory.
 - Endpoint names are the single authoritative invocation names. The endpoint passed to
-  the CLI must match the catalog exactly; do not alias-map (the `protein_dock` tool's
-  endpoint in the catalog is `dock`), trim prefixes, or rename-and-retry after a
-  `not_found`. When inconsistent with the catalog, terminate and report the
-  configuration problem.
+  the CLI must match the catalog exactly; do not alias-map, trim prefixes, or
+  rename-and-retry after a `not_found`. When inconsistent with the catalog, terminate
+  and report the configuration problem.
 - A call may only be reported as successful when the CLI subprocess exits 0 AND the
   top-level `ok` in its JSON output is `true`. The CLI top-level `data` holds the
   service response; read the server-side return contract per the corresponding

@@ -41,29 +41,40 @@ Write-Host "  version : $Version"
 Write-Host "  commit  : $Commit"
 Write-Host "  output  : $InstallDir\delta-cli.exe"
 
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+$InstallDir = [IO.Path]::GetFullPath($InstallDir)
+New-Item -ErrorAction Stop -ItemType Directory -Force -Path $InstallDir | Out-Null
 $ExePath = "$InstallDir\delta-cli.exe"
-$Source = "$RepoRoot\cmd\delta-cli"
-
-$Proc = Start-Process go -ArgumentList "build", "-ldflags", $Ldf, "-o", $ExePath, $Source `
-    -NoNewWindow -Wait -PassThru
-if ($Proc.ExitCode -ne 0) {
-    Write-Error "Build failed."
-    exit 1
+Push-Location -LiteralPath $RepoRoot
+try {
+    & go build -ldflags $Ldf -o $ExePath ./cmd/delta-cli
+    if ($LASTEXITCODE -ne 0) { exit 1 }
 }
+finally {
+    Pop-Location
+}
+& $ExePath --version
+if ($LASTEXITCODE -ne 0) { exit 1 }
 
-# Add to user PATH if not already present
+# Match complete PATH entries and prefer this installation over user-level shims.
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($UserPath -notlike "*$InstallDir*") {
-    [Environment]::SetEnvironmentVariable(
-        "Path",
-        "$UserPath;$InstallDir",
-        "User"
-    )
-    Write-Host "[delta-cli] Added $InstallDir to user PATH."
-    Write-Host "[delta-cli] Restart your terminal to use 'delta-cli'."
-} else {
-    Write-Host "[delta-cli] $InstallDir is already in user PATH."
+$Entries = @($UserPath -split ';' | Where-Object {
+    $_ -and [Environment]::ExpandEnvironmentVariables($_.Trim().Trim('"')).TrimEnd('\', '/') -ine $InstallDir.TrimEnd('\', '/')
+})
+[Environment]::SetEnvironmentVariable("Path", (@($InstallDir) + $Entries -join ';'), "User")
+$env:Path = "$InstallDir;$env:Path"
+foreach ($scope in @("Machine", "User")) {
+    $SearchPath = [Environment]::GetEnvironmentVariable("Path", $scope)
+    foreach ($entry in ($SearchPath -split ';')) {
+        if (-not $entry) { continue }
+        $Directory = [Environment]::ExpandEnvironmentVariables($entry.Trim().Trim('"'))
+        if ($Directory.TrimEnd('\', '/') -ieq $InstallDir.TrimEnd('\', '/')) { break }
+        foreach ($Name in @("delta-cli.exe", "delta-cli.com", "delta-cli.cmd", "delta-cli.bat", "delta-cli.ps1")) {
+            $Candidate = Join-Path $Directory $Name
+            if (Test-Path -LiteralPath $Candidate -PathType Leaf) {
+                Write-Warning "A higher-priority command may shadow delta-cli: $Candidate"
+            }
+        }
+    }
 }
-
+Write-Host "[delta-cli] Restart open terminals and IDEs to pick up user PATH changes."
 Write-Host "[delta-cli] Installed successfully: $ExePath"

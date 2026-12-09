@@ -26,6 +26,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -buildvcs=false -ldflags "${LDFLA
 
 echo "Building delta-cli-windows-amd64.exe ..."
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -buildvcs=false -ldflags "${LDFLAGS}" -o bin/delta-cli-windows-amd64.exe ./cmd/delta-cli
+CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -buildvcs=false -ldflags "${LDFLAGS}" -o bin/delta-cli-windows-arm64.exe ./cmd/delta-cli
 
 echo "Done."
 ls -la bin/

@@ -18,7 +18,10 @@ const PKG = "@delta-infra/cli";
   // packaged version has no matching release.
   function registryLatestVersion() {
     try {
-      const out = require("child_process").execFileSync("npm", ["view", PKG, "version"], {
+      const npmArgs = ["view", PKG, "version"];
+      const command = process.platform === "win32" ? "cmd.exe" : "npm";
+      const args = process.platform === "win32" ? ["/d", "/c", "npm.cmd", ...npmArgs] : npmArgs;
+      const out = execFileSync(command, args, {
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 15000,
         encoding: "utf8",
@@ -41,6 +44,7 @@ const PKG = "@delta-infra/cli";
   }
 
   const VERSION = resolveVersion();
+let installedVersion = "";
 const NAME = "delta-cli";
 const REPO = "yzailab/delta-infra-cli";
 const DEFAULT_ALLOWED_HOSTS = new Set([
@@ -391,30 +395,47 @@ function extractAndInstall(tmpDir, archivePath) {
     }
 
     const binaryName = NAME + (isWindows ? ".exe" : "");
-    const extractedBinary = path.join(tmpDir, NAME + "-" + platform + "-" + arch);
-    if (fs.existsSync(extractedBinary)) {
-      fs.copyFileSync(extractedBinary, dest);
-    } else {
-      // Fallback: try the plain name (older release format)
-      const plainBinary = path.join(tmpDir, binaryName);
-      if (fs.existsSync(plainBinary)) {
-        fs.copyFileSync(plainBinary, dest);
-      } else {
-        // Search in tmpDir
-        const files = fs.readdirSync(tmpDir).filter(function(f) { return f.indexOf(NAME) !== -1 || f.indexOf(binaryName) !== -1; });
-        if (files.length > 0) {
-          fs.copyFileSync(path.join(tmpDir, files[0]), dest);
-        } else {
-          throw new Error("Binary not found in extracted archive. Files: " + fs.readdirSync(tmpDir).join(", "));
-        }
-      }
+    const releaseName = NAME + "-" + platform + "-" + arch + (isWindows ? ".exe" : "");
+    const extractedBinary = [
+      path.join(tmpDir, releaseName),
+      path.join(tmpDir, binaryName),
+      path.join(tmpDir, "bin", releaseName),
+    ].find(file => fs.existsSync(file));
+    if (!extractedBinary) {
+      throw new Error("Binary not found in extracted archive. Files: " + fs.readdirSync(tmpDir).join(", "));
     }
+    fs.copyFileSync(extractedBinary, dest);
     fs.chmodSync(dest, 0o755);
     ensureExecutable(path.join(__dirname, "run.js"));
     console.error("Installed to " + dest);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+// Run the installed binary's --version as a post-install self-check. A binary
+// that is present but cannot execute is exactly what the run.js fallback cannot
+// repair, so fail the install loudly instead of leaving a broken CLI that only
+// explodes on first use.
+function selfCheck() {
+  let versionOut;
+  try {
+    versionOut = execFileSync(dest, ["--version"], {
+      encoding: "utf8",
+      timeout: 10000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch (e) {
+    console.error("[FAIL] Self-check failed: the downloaded binary does not run:");
+    console.error("  Binary: " + dest);
+    console.error("  Reason: " + (e.message || e));
+    console.error("  Try one of:");
+    console.error("    1. Re-run: npm install -g " + PKG);
+    console.error("    2. Check antivirus / SmartScreen restrictions on the binary above");
+    console.error("    3. Install from a local archive: DELTA_CLI_ARCHIVE=<path-to-" + archiveName + "> npm install -g " + PKG);
+    process.exit(1);
+  }
+  return versionOut;
 }
 
 function install() {
@@ -447,6 +468,10 @@ function install() {
           verifyChecksum(archivePath, expectedHash);
           console.error("Checksum verified");
           extractAndInstall(tmpDir, archivePath);
+          installedVersion = selfCheck();
+          // Success is reported only here — after the async download + checksum +
+          // self-check actually completed (install() itself returns synchronously).
+          console.error(`${NAME} v${VERSION} installed successfully (self-check: ${installedVersion})`);
           return;
         } catch (e) {
           console.error("Failed: " + e.message + " (" + downloadUrls[i] + ")");
@@ -485,7 +510,8 @@ if (require.main === module) {
 
   try {
     install();
-    console.log(`${NAME} v${VERSION} installed successfully`);
+    // The success message is printed by install() after the async download +
+    // checksum + self-check complete; stdout must stay free for structured data.
   } catch (err) {
     console.error(`Failed to install ${NAME}:`, err.message);
     console.error(

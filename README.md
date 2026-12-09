@@ -45,7 +45,7 @@ delta-cli upgrade --cli-only
 delta-cli upgrade --skills-only
 ```
 
-升级 CLI 时会通过 `npm install -g @delta-infra/cli@latest` 拉取最新版本；升级 Skills 时会通过 `npx skills add` 重新安装 AI Skills。
+Windows 原生安装可用 `delta-cli upgrade --cli-only` 从 GitHub Releases 校验并更新 EXE，无需 Node.js。npm 安装通过 npm 更新 CLI。升级 Skills 需要 Node.js 和 npm。
 
 ### 方式二：直接下载 Binary
 
@@ -75,9 +75,9 @@ Remove-Item -Path delta-cli.zip
 
 ### 方式三：一键安装脚本（国内用户推荐 / 无 npm 也可用）
 
-安装脚本会**自动检测环境**：
-- **已有 npm** → 安装 `@delta-infra/cli` npm 包（自动尝试国内 npm 镜像 npmmirror，失败回退 npm 官方源）
-- **没有 npm** → 直接通过纯 shell 方式下载二进制（PowerShell + curl / bash + curl + tar，Windows 10+、macOS、Linux 均自带），**无需安装 Node.js/npm**
+Windows 默认安装原生 EXE 到 `%LOCALAPPDATA%\Programs\delta-cli` 并更新用户 PATH，无需 npm。安装后重新打开终端或 IDE，在 PowerShell、CMD 或 Git Bash 中运行 `delta-cli --version`。若旧安装仍被优先找到，用 `where.exe delta-cli` 查看路径，再调整对应 PATH 项。
+
+macOS 和 Linux 优先使用 npm（先尝试 npmmirror，再回退到 npm 官方源），无 npm 时直接下载二进制。
 
 ```bash
 # Linux / macOS
@@ -94,6 +94,16 @@ Invoke-RestMethod -Uri https://raw.githubusercontent.com/yzailab/delta-infra-cli
 ```bash
 npm install -g @delta-infra/cli
 ```
+
+> **npm 安装脚本提示**：如果全局安装时看到 `allow-scripts` 警告，或安装后缺少二进制，任选其一：
+>
+> 1. 仅为本次全局安装批准本包的安装脚本：
+>
+>    ```bash
+>    npm install -g @delta-infra/cli --allow-scripts=@delta-infra/cli
+>    ```
+>
+> 2. 直接运行一次 `delta-cli` —— 首次调用会自动补装二进制。
 
 `postinstall` 会按以下顺序尝试下载当前平台的二进制：
 
