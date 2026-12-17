@@ -152,6 +152,29 @@ contains the required combinations, request fields, defaults and outputs; do not
 other endpoint docs. Multi-step tasks are decomposed by this Skill's routing rules,
 reading only the references of the endpoints actually involved in each step.
 
+## Health & Readiness
+
+The Huada service exposes two read-only probe endpoints for diagnostics:
+
+| Endpoint | Probe | Response |
+| --- | --- | --- |
+| `healthz` | Liveness | Always 200 `{"status":"alive"}` while the process responds; no dependency checks |
+| `readyz` | Readiness | Checks Redis (shared by the Celery broker) connectivity with a short timeout; 200 `{"status":"ready","checks":{"redis":"ok"},"uptime_s":N}` when ready, 503 `{"status":"not_ready","checks":{"redis":"error: ..."},"uptime_s":N}` otherwise |
+
+`readyz` only checks this service process's Redis dependency; it does not check Celery
+worker liveness (workers are side processes and are not part of this service's readiness).
+
+```text
+delta-cli science invoke --tool protein_tools --endpoint healthz
+delta-cli science invoke --tool protein_tools --endpoint readyz
+```
+
+Call these only for diagnostics or when the user explicitly asks for a health check;
+do not add them to ordinary workflows. Use the probe endpoints only when they appear in
+the live catalog (`delta-cli science endpoints list protein_tools`). An unready response
+(`readyz` 503 / `not_ready`) is a service failure for the current call; keep the probe
+business status distinct from the CLI envelope's top-level `ok`.
+
 ## Routing Boundaries
 
 - Use `protenix` for pure protein structure prediction; use `esmfold2_predict` for
