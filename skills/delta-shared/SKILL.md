@@ -37,12 +37,14 @@ Do not use interactive `config init` (without flags), as it may hang when stdin 
 
 1. Environment variables: `DELTA_INFRA_BASE_URL`, `DELTA_INFRA_TOKEN`, `DELTA_INFRA_API_KEY`
 2. `base_url`, `token`, and `apikey` in `~/.delta-infra/config.json` (environment values override file values)
-3. Default value: only `base_url` has an internal default
+3. Only `base_url` has a built-in default.
 4. If none of the above are available, **you must ask the user**; do not make anything up
 
 ### Runtime credentials
 
 The CLI sends the effective credential in the `Authorization: Bearer <credential>` header; an API key takes precedence over a token when both are configured. It adds `X-User-Uid` when it can parse a `uid` from the credential as an unverified JWT.
+
+Environment overrides apply per field. A stored API key can still take precedence over `DELTA_INFRA_TOKEN`. Check `delta-cli auth status` for the effective local method. Never print the credential. `config init` can retain an existing credential when its flag is omitted. `auth login` refuses to save credentials when the temporary base URL differs from the stored server. For temporary use, supply the matching environment credentials. For persistent changes, confirm the intended server first. A login status of `token_saved` or `apikey_saved` means the saved value may be shadowed by a higher-priority credential.
 
 ## Querying user information and remaining credits
 
@@ -85,7 +87,7 @@ On a server without the endpoint the command fails with `error.type: not_found` 
 - **Do not install the CLI proactively**: if the user says it is not installed, direct them to the README or `install.sh`; do not choose an installation method yourself.
 - **Confirm intent before write or delete operations**: tell the user what commands such as `sandbox kill`, `sandbox finish` and `sandbox write` will affect.
 - `~/.delta-infra/config.json` must have `0600` permissions; do not loosen them manually.
-- **The sandbox must be destroyed explicitly**: after calling `sandbox create`, call `sandbox kill` before the current task ends (use `finish` when results must be preserved). Sandboxes do get reclaimed automatically (default `--max-life` is 30 minutes; private compute starts the clock when create is accepted and the platform reclaims, while third-party compute starts at readiness and the server reclaims at max-life plus up to 10 minutes of grace), but the platform may reclaim early and automatic reclamation does not write back to OSS — relying on it loses artifacts. Do not skip destruction, even if an error occurs.
+- **Release resources explicitly.** [Verify required downloads](../delta-sandbox/references/lifecycle.md#verify-downloads) before `sandbox kill` or `sandbox finish`. A successful directory pull can report missing files. A pending destroy request needs follow-up even with `ok=true`. Check [destruction and write-back separately](../delta-sandbox/references/lifecycle.md#confirm-destruction).
 
 ## JSON output conventions
 
@@ -95,11 +97,11 @@ On a server without the endpoint the command fails with `error.type: not_found` 
 ```
 
 AI agent parsing rules:
-- Always check `ok`; do not rely on the exit code alone.
+- Check both the process exit status and `ok` for JSON envelopes. Even an error envelope may include useful `data`. A successful lookup can describe a failed or pending operation. With SSE, read until process exit. An `ok=true` snapshot can precede a timeout error.
 - `error.type` is the stable field for branching on: `auth`, `permission`, `not_found`, `validation`, `network`, `api`, `command_failed`, `timeout`, `unknown_execution_state`, `content_integrity_mismatch`, `content_size_mismatch`, `internal`.
-- `error.hint` may be shown to the user. **Act on it rather than retrying blindly**: for a failed `sandbox create` the hint names the concrete cause and the next step (for example, the image was not cached on the target node — retry, or pick a GPU type whose node already has the image).
-- `error.request_id` identifies the same failure in the server log; quote it when reporting the failure.
-- `data.error_code` is the machine-readable reason when the envelope itself is a business error (`code=-1`) or an idempotent no-op success: `sandbox_not_found` (the sandbox no longer exists — do not retry, create a new one), `sandbox_already_gone` with `data.already_gone: true` (`kill`/`finish`/`dispose` on an already-destroyed sandbox — this is success, not a failure), `expose_not_found` (no active tunnel on that port — check `sandbox exposes <id>`), `port_pool_exhausted` (recycle stale tunnels or retry later), `upstream_unavailable` (provider temporarily unreachable — check `sandbox list` before retrying).
+- Read `error.hint` and check whether the request could already have taken effect before retrying.
+- Keep `error.request_id` when present. An operation ID identifies a create or destroy request. A command uses its own `execution_id`.
+- Inspect `error.details.error_code` and any `data.error_code` when present. For example, `IdempotencyConflict` refers to a different payload, `kill_failed` leaves release unresolved, and `upstream_unavailable` leaves log status unknown. `already_gone=true` confirms absence for the matching destroy target. On create it can mean the original instance ended.
 - On a failed `sandbox create` from a new server, `error.details` carries structured diagnostics: `diagnostics_version`, `stage`, `retryable` (whether a retry can help), `suggested_actions`, and a nested `details` map (for example `suggested_gpu_types`, `provider_label`). When the CLI has no built-in hint for the error code, the server-provided `hint` is used.
 
 ## Exit code conventions
@@ -111,11 +113,11 @@ AI agent parsing rules:
 | permission | 4 | Insufficient permissions |
 | not_found | 5 | Sandbox or file does not exist |
 | network | 6 | DNS, timeout or connection failure |
-| api | 7 | Server returned a non-2xx response |
-| command_failed | 8 | Command failed inside the sandbox (non-zero `exit_code` or an error); on the SSE path, an error envelope is appended after the `complete` frame, with the stderr tail in `message` for quick reference |
-| content_integrity_mismatch / content_size_mismatch | 12 | File-transfer verification failed (sha256 or byte-count mismatch): the file is not byte-exact — retry the transfer instead of using the file |
+| api | 7 | HTTP or business error, unconfirmed operation, unavailable logs or incomplete file receipt. Inspect `error.details` and any returned `data`. |
+| command_failed | 8 | Nonzero remote exit or reported command error. Recheck conflicting results before repeating work. |
+| content_integrity_mismatch / content_size_mismatch | 12 | File transfer could not be verified. Inspect any partial receipt and verify affected paths before retrying. |
 | timeout | 11 | A local wait deadline elapsed (`sandbox run-bg --wait`): the remote command may still be running — `error.details` keeps `sandbox_id`, `execution_id` and `remote_state` (`not_cancelled` / `cancelled` / `cancel_failed`) so it can be queried or cancelled |
-| unknown_execution_state | 13 | The command's outcome is **unknown** (the stream ended before the `complete` frame, or only an error frame arrived). Never treat this as success and never guess the exit code |
+| unknown_execution_state | 13 | Missing or conflicting execution identity, unavailable logs during a wait, or an unconfirmed command outcome. Never guess the exit code. |
 | internal | 10 | Internal client error |
 
 ## Upgrade check
@@ -133,11 +135,11 @@ delta-cli upgrade
 | `error.type: auth` / `method: none` | Check the server address and local credential configuration. If no credential is configured or the server rejects it, ask the user once for a credential; use `--apikey` for an API key or `--token` for a bearer token, or set the matching `DELTA_INFRA_API_KEY` / `DELTA_INFRA_TOKEN` environment variable. An invalid, expired or unauthorised API key is reported as `error.type: auth` (with a hint to run `delta-cli auth login`) — do not treat it as a server failure or retry the same command unchanged. |
 | `error.type: permission` | Check whether the current credential has sufficient permissions; if needed, ask for a credential with the required permissions. |
 | `error.type: not_found` | Check `sandbox_id` / path. If the command was `delta-cli quota` / `quota --pool`, the server predates the hardware-quota endpoint — upgrade it, or fall back to `usage` (credits only) and the create rejection codes |
-| `error.type: network` | Check `base_url` and network connectivity |
+| `error.type: network` | Check the server address and connectivity. A lost response may hide successful submission. Recover the original operation or execution before repeating a mutation. |
 | `error.type: validation` | Check required flags and argument formats |
-| `error.type: command_failed` | Command failed inside the sandbox: the envelope's `message` already includes the stderr tail to help locate the issue quickly; the full `stderr` / `result_summary` are in the `complete` frame. Retry or correct the command |
-| `error.type: timeout` | A local wait deadline elapsed, **not** a command failure. Read `error.details.execution_id` and query it with `sandbox logs <id> --execution-id <exec_id>`; cancel the still-running command with `sandbox cancel <id> --execution-id <exec_id>` (or re-run with `--cancel-on-timeout` so the CLI cancels it for you) |
-| `error.type: unknown_execution_state` | The remote outcome is unknown — the CLI will not guess. Re-check the command with `sandbox logs <id> --execution-id <exec_id>` (the execution id is in the error details) before deciding whether it succeeded |
-| `sandbox create` failed (`error.type: api` with a specific `hint`) | Follow the hint — it names the cause and the next step. "the image may not be cached on the target node" → retry once (the pull continues in the background, so later creates succeed) or pick a GPU type whose node already has the image. "check the target node's free disk space" → a retry will not help until an operator frees the node. A failed create leaves no sandbox behind, so retrying is safe. Quote `error.request_id` when reporting it. On new servers `error.details` adds `stage`/`retryable`/`suggested_actions` for a machine-readable retry decision. |
+| `error.type: command_failed` | Check the remote exit and stderr. If a stream error accompanies exit 0, verify the original logs and output before concluding failure or retrying. |
+| `error.type: timeout` | Local waiting stopped. Check `error.details.remote_state` and follow the original `execution_id`. Do not resubmit just to enable cancellation. |
+| `error.type: unknown_execution_state` | Keep any IDs from `data`, `error.details` or the original response. [Recover the command](../delta-sandbox/references/lifecycle.md#recover-a-background-command) before retrying. |
+| `sandbox create` failed, pending or uncertain | [Check the operation](../delta-sandbox/references/lifecycle.md#recover-a-create) using the request ID or original key. Preserve the original parameters and key for a retry of the same request. Never assume an error rules out a live instance. |
 | `sandbox create` rejected with `TIER_*` / `SUBACCOUNT_*` | Account/plan quota rejection, not a transient failure — do not retry the same request unchanged. See the quota row in `delta-sandbox`'s recovery table for which dimension to reduce or which model/provider/image to choose. |
 | Configuration file parsing failed | Check that `~/.delta-infra/config.json` contains valid JSON |

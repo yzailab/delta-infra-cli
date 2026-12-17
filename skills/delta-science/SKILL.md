@@ -1,6 +1,6 @@
 ---
 name: delta-science
-description: "The unified entry point for the company's online Science capabilities; all calls go through Delta CLI. Use this Skill for compound, CID, SMILES or molecular-property lookup; batch PubChem and RDKit enrichment; molecular descriptors or similarity; crystal, CIF or space-group parsing; cloud XRD phase identification or refinement; materials-table modelling or candidate recommendations; Quantum ESPRESSO/QE DFT; LAMMPS; Bayesian optimisation from experimental data; reaction-condition optimisation; and any LDM/discovery-model, KRAS G12D small-molecule generation and optimisation, fixed-pool/PDF2Dock trajectory, or antibody CDRH3 optimisation task; or protein/bioinformatics analysis — mutation prediction (zero-shot or multi-site), protein and protein/DNA/RNA/ligand complex structure prediction (Protenix/ESMFold2), sequence extraction (PDB/FASTA/Foldseek), MSA computation, optimal-pH and solubility prediction, enzyme kinetics (kcat/Km), protein design (MPNN/RFdiffusion3), docking and Vina scoring, pocket/surface-charge/tunnel/conservation/active-site/interface analysis, single-site primer design, and PubMed/PubChem/UniProt/ProTrek retrieval. Do not use the retired large-discovery-model Skill, legacy gateway scripts, web search or local scientific libraries to bypass Delta CLI. Return text directly for ordinary lookups, comparisons or checks by default; do not add JSON/CSV, report, image or chart steps unless the user explicitly asks to save, export, plot or generate a file."
+description: "Use Delta CLI for online Science tasks. Covers compound, CID and SMILES lookup, PubChem and RDKit enrichment, molecular descriptors and similarity, crystals, CIF, space groups, XRD identification and refinement, materials modelling, Quantum ESPRESSO (QE) DFT, LAMMPS, Bayesian and reaction optimisation, LDM discovery models, KRAS G12D, PDF2Dock and antibody CDRH3. Also covers protein and bioinformatics analysis, mutation prediction, structures and complexes, Protenix, ESMFold2, PDB, FASTA, Foldseek, MSA, optimal pH, solubility, enzyme kinetics, MPNN, RFdiffusion3, docking, Vina, pockets, surface charge, tunnels, conservation, active sites, interfaces, primers, PubMed, UniProt and ProTrek. Route Science operations and artifact downloads through Delta CLI. Return text for ordinary lookups and comparisons. Create files, reports or plots only when requested."
 metadata:
   requires:
     bins: ["delta-cli"]
@@ -74,6 +74,11 @@ delta-cli science file invoke --tool materials-design --endpoint job-submit \
 delta-cli science file download --tool qe --endpoint artifact-content \
   --params '{"artifact_id":"sha256:<digest>"}' --output result.bin
 ```
+
+When a downloaded JSON artifact itself contains `code` and `data`, use
+`delta-cli science file download --raw-json` with the same tool, endpoint, parameters and output path to preserve the complete successful
+JSON document. Without it, the CLI may unwrap a legacy success envelope to its `data`.
+Attachments retain their original bytes. The flag does not suppress service errors.
 
 Use `--params JSON` only when the reference explicitly defines fields as query parameters. Do not
 concatenate JSON into command code; pass it as a single JSON argument using the calling

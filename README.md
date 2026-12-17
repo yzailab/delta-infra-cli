@@ -136,18 +136,18 @@ DELTA_CLI_ARCHIVE=/path/to/delta-cli-linux-amd64.tar.gz npm install -g @delta-in
 delta-cli config init
 ```
 
-服务端地址无需人工填写：默认使用 `https://delta-infra-nacos.yangtzeailab.com`（已有配置则沿用其中的 base_url），仅交互式提示 Bearer Token（可选，也可后续用 `auth login` 配置）。
+默认网关为 `https://delta-infra-nacos.yangtzeailab.com`，已有配置会沿用原地址。交互式初始化会依次询问未提供的 Bearer Token 和 API Key，均可跳过并稍后用 `auth login` 配置。
 
-如需指向自建服务器，可通过 flag 或环境变量一次性指定：
+自建部署请填写网关根地址。CLI 会追加 `/sandbox/api/v1`、`/science_tool` 或 `/infra`，请勿重复填写 API 路径。
 
 ```bash
 # 通过 flag
 delta-cli config init \
-  --base-url http://your-server/api/v1 \
+  --base-url https://your-gateway.example.com \
   --token your-token
 
 # 通过环境变量（API Key 或 Token 二选一）
-export DELTA_INFRA_BASE_URL=http://your-server/api/v1
+export DELTA_INFRA_BASE_URL=https://your-gateway.example.com
 export DELTA_INFRA_API_KEY=your-api-key        # 或 DELTA_INFRA_TOKEN
 delta-cli config init
 ```
@@ -170,13 +170,24 @@ delta-cli auth login --token <your-token>
 # 交互式登录（可直接粘贴 Key/Token，CLI 会自动识别格式）
 delta-cli auth login
 
-# 查看认证状态
+# 查看本地生效的认证方式
 delta-cli auth status
 ```
 
-也可以通过环境变量指定：`DELTA_INFRA_API_KEY=<key>` / `DELTA_INFRA_TOKEN=<token>`。
+`auth status` 只检查本地配置。可用 `delta-cli quota` 只读验证当前网关和凭据是否能访问配额接口。
+
+环境变量按字段覆盖配置文件，再按 API Key 优先的顺序选用凭据。已有 API Key 时，单独设置 `DELTA_INFRA_TOKEN` 仍可能使用原 Key。`config init` 会持久化提供的值，同一地址下省略凭据可能保留旧值，切换地址时会清除旧服务器的凭据。临时网关地址与保存的地址不一致时，`auth login` 会拒绝写入。
 
 ### 3. Sandbox 生命周期
+
+纯 CPU 任务先用 `delta-cli sandbox images --cpu-only` 筛选镜像，再将返回的 `image_name` 传给 `create --image-name` 并设置 `--gpu 0`。`--cpu-only` 是列表过滤条件，`--gpu 0` 才指定创建时申请的卡数。零卡任务请省略 `--gpu-type` 和 `--gpu-mem`。
+
+```bash
+delta-cli sandbox images --cpu-only
+delta-cli sandbox recommend --cpu 2 --memory 8Gi --gpu 0
+```
+
+新服务端在零卡请求下只推荐可见、支持纯 CPU 且满足最低 CPU 和内存要求的镜像，无匹配时新版 CLI 退出 7，`error.details.error_code` 为 `NO_IMAGE_FOUND`。旧服务端可能推荐仅支持 GPU 的镜像，请通过目录核对。旧 CLI 可能仅显示错误消息和提示。以下是 GPU 任务示例。
 
 ```bash
 # 创建带 GPU 的 sandbox（--max-life 默认 30 分钟，长任务请调高）
@@ -185,8 +196,8 @@ delta-cli auth status
 #     时间也计入 max-life；到期由平台回收。
 #   - 第三方算力：从沙箱就绪（本地记录 started_at）开始计时，
 #     由服务端 cleanup 在 max-life + 最多 10 分钟宽限后回收。
-#   - 自动回收（含平台提前回收）不会做 OSS 写回；需要保留产物请提前 pull 或
-#     显式 `sandbox finish`。`sandbox status` 会返回 expires_at / reclaim_source /
+#   - 自动回收不会做 OSS 写回。重要文件请提前 pull 并验证。
+#     `sandbox status` 会返回 expires_at / reclaim_source /
 #     termination_reason，沙箱结束后仍可查询。
 # ⚠️ 资源语义：`--memory` 是容器 CPU 内存【总量】（每沙箱一份）；`--gpu-mem` 是【每张卡】的显存（MiB）——
 # `--gpu 2 --gpu-mem 8000` = 每卡 8000MiB、总显存 16000MiB（私有算力直接按每卡注解调度；
@@ -194,26 +205,20 @@ delta-cli auth status
 # 注意：服务端已移除 shmSize / devices 资源字段，CLI 的 --shm-size / --devices 已被移除。
 # `--ready-timeout` 是**创建阶段**等待沙箱就绪的上限（秒，默认 600，范围 10-1800）：冷节点首次拉取大镜像
 # （如 2.9GB 层）常超过 60s，提高它可避免 error_code=SandboxReadyTimeout。对全部算力生效（私有算力 /
-# 第三方算力）。注意它与 `--max-life`（创建成功后的存活时长）是两回事。
+# 第三方算力）。注意它与 `--max-life`（存活时长，起算点见上文）是两回事。
 delta-cli sandbox create \
   --image-name "PyTorch CUDA13 (GPU)" \
   --cpu 4 --memory 16Gi --gpu 1 \
   --max-life 120
 
-
-# 需要长期存活、不被自动清理的 sandbox：加 --no-auto-cleanup
-# （同时关闭平台 TTL 与服务端 cleanup，仅显式 kill/finish 可销毁）
-delta-cli sandbox create \
-  --image-name "PyTorch CUDA13 (GPU)" \
-  --cpu 4 --memory 16Gi --gpu 1 \
-  --no-auto-cleanup
+# 如需禁用自动清理，可在创建时使用 --no-auto-cleanup 并在任务结束后显式销毁。
 
 # 运行命令（短任务同步执行，长任务用 run-bg 替代 run）
 delta-cli sandbox run <sandbox_id> \
   --command "<命令>" \
   --timeout 3600
 
-# v1.0.85+ sandbox run 默认走 SSE 实时流：stdout 为原始 data: 帧（无末尾信封），
+# sandbox run 默认输出 SSE。成功时 stdout 为原始 data: 帧，失败时可能追加错误信封，
 # exit_code / log_file / stdout_tail / duration_seconds 在 complete 帧中
 delta-cli sandbox run <sandbox_id> --command "echo '{\"status\":\"ok\",\"result\":\"done\"}'" --timeout 60
 
@@ -227,16 +232,19 @@ delta-cli sandbox run <sandbox_id> --command "python run.py" --timeout 600 --for
 # 后台任务 + 等待 + 统一结果
 delta-cli sandbox run-bg <sandbox_id> --command "python train.py" --timeout 3600 --wait --format json
 
-# 读取结果文件
-delta-cli sandbox read <sandbox_id> --path /workspace/result.json
+# 若任务在沙箱工作目录中写入了 result.json，读取并下载它
+delta-cli sandbox read <sandbox_id> --path result.json
+delta-cli sandbox pull <sandbox_id> --source result.json --target ./result.json
 
-# 销毁 sandbox（销毁在服务端继续执行，响应带 request_id）
+# 验证结果和本地文件后销毁。若仅收到 pending，按返回的 request_id 查询终态
 delta-cli sandbox kill <sandbox_id>
-
-# 创建重试幂等 + 事后对账
-delta-cli sandbox create --image-name <镜像名> --idempotency-key retry-001
 delta-cli sandbox operation <request_id>
 ```
+
+- 首次提交前，为每个逻辑请求**保存唯一的幂等键** `--idempotency-key` 和参数。断线、`pending` 或 `uncertain` 时，先用 `sandbox operation <request_id>` 对账。缺少请求 ID 时，用 `sandbox operation --operation create --limit 20` 按幂等键查找。重试相同请求时复用原键和参数。遇到 `IdempotencyConflict` 要核对参数，不能把冲突记录当作本次结果。回放成功后用 `sandbox status <sandbox_id>` 确认沙箱仍可用。
+- 自动化脚本应**同时检查进程退出码和执行结果**，核对 `ok`、`finished`、`exit_code` 和执行 ID。`result_summary` 可能只是进度信息，业务结果须独立校验。CLI 不会自动生成 `result.json`。
+- **目录下载可能在文件缺失时仍返回 `ok=true`。** 核对 `warnings`、`incomplete`、`files`、`entries`、本地文件和 `digest_verified`。过滤条件未命中时可能没有 `incomplete`。先补齐必需文件，再执行 `kill` 或 `finish`。
+- **销毁和写回要分别核对。** `operation_status=pending` 仅表示已受理。用 `sandbox operation <request_id>` 查询 `data.status`。销毁成功时仍可能写回失败。直接回执中的 `data.writeback_status` 或账本中的 `data.result.writeback_status` 为 `succeeded` 才能确认写回，`failed` 表示失败，`skipped` 表示跳过，字段缺失时结果未知。
 
 ## 命令列表
 
@@ -251,7 +259,7 @@ delta-cli sandbox operation <request_id>
 | `delta-cli auth login` | 交互式登录（自动识别 API Key / Token） |
 | `delta-cli auth login --apikey <key>` | API Key 认证（推荐） |
 | `delta-cli auth login --token <token>` | Token 认证 |
-| `delta-cli auth status` | 查看认证状态 |
+| `delta-cli auth status` | 查看本地生效的认证方式，不请求服务器 |
 | `delta-cli upgrade` | 升级 CLI 和 AI Skills 到最新版本 |
 | `delta-cli upgrade --check` | 检查是否有可用更新 |
 | `delta-cli upgrade --cli-only` | 只升级 CLI 二进制 |
@@ -271,21 +279,21 @@ delta-cli sandbox operation <request_id>
 |------|------|
 | `delta-cli sandbox list` | 列出当前用户的 sandbox 实例（新服务端默认返回摘要字段 `sandbox_id`/`status`/`image`；需要完整字段请用 `sandbox status <id>`） |
 | `delta-cli sandbox resources` | 按算力来源（`compute_sources[].source`：私有/第三方）查看平台当前库存（GPU/显存/核心）；这是平台库存而非账号剩余配额——账号额度请用 `delta-cli quota` |
-| `delta-cli sandbox images` | 查看可用镜像列表（每条含 `image_name`/`tags`/`description`/`supports_shared_workspace`；新服务端还可选含 `source`（恒有，private/third_party）/`provider_label`/`compatible_gpu_types`——后者可用于选择计划内允许的 `--gpu-type`。`supports_shared_workspace=true` 表示该算力来源可开共享工作区，可与 `--shared-workspace` 搭配；实际播种/写回由平台创建时探测镜像内 rclone 决定） |
-| `delta-cli sandbox recommend --cpu N --memory XGi` | 获取资源配置推荐（新服务端还可选返回 `source`/`gpu_type`/`provider_label`；`gpu_type` 可直接回填 create 的 `--gpu-type`） |
-| `delta-cli sandbox create --image-name <镜像名> [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | 创建 sandbox 容器（`--image` 为旧别名；**`--idempotency-key`**：网络重试时用同一个键会回放原 sandbox 而不会重复创建，同键换参数会被拒绝；响应含 `request_id`/`operation_status`/`replayed`；`--no-auto-cleanup` 同时关闭平台 TTL 与服务端 cleanup，仅显式 kill/finish 可销毁；`--shared-workspace` 默认 true：启用共享工作区（播种/写回由平台创建时探测镜像内 rclone 决定，镜像无 rclone 时跳过、数据不跨沙箱持久）；false 跳过播种/写回，适合快速任务；`--ready-timeout` 对全部算力生效（默认 600，范围 10-1800），冷节点首次拉大镜像时调高可避免 `error_code=SandboxReadyTimeout`，与 `--max-life`（存活时长）无关。`--shm-size` / `--devices` 已随服务端 shmSize/devices 下线移除） |
+| `delta-cli sandbox images [--cpu-only]` | 指定 `--cpu-only` 时仅列出 `supports_cpu_only=true` 的镜像。省略过滤条件查看可用镜像列表（每条含 `image_name`/`tags`/`description`/`supports_shared_workspace`；新服务端还可选含 `source`（恒有，private/third_party）/`provider_label`/`compatible_gpu_types`——后者可用于选择计划内允许的 `--gpu-type`。`supports_shared_workspace=true` 表示该算力来源可开共享工作区，可与 `--shared-workspace` 搭配；实际播种/写回由平台创建时探测镜像内 rclone 决定） |
+| `delta-cli sandbox recommend --cpu N --memory XGi [--gpu N] [--gpu-mem N]` | 资源推荐可包含 `source`、`gpu_type`、`provider_label`。`estimated_price_per_hour` 可能为 null，有积分报价时应同时读取 `credits` 和 `price_unit`。 |
+| `delta-cli sandbox create --image-name <镜像名> [--cpu N --memory XGi --gpu N] [--gpu-type <型号>] [--gpu-mem N] [--max-life M] [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | 创建 sandbox 容器，`--gpu` 默认 0（`--image` 为旧别名；**`--idempotency-key`**：网络重试时用同一个键会回放原 sandbox 而不会重复创建，同键换参数会被拒绝；响应含 `request_id`/`operation_status`/`replayed`；`--no-auto-cleanup` 同时关闭平台 TTL 与服务端 cleanup，仅显式 kill/finish 可销毁；`--shared-workspace` 默认 true：启用共享工作区（播种/写回由平台创建时探测镜像内 rclone 决定，镜像无 rclone 时跳过、数据不跨沙箱持久）；false 跳过播种/写回，适合快速任务；`--ready-timeout` 对全部算力生效（默认 600，范围 10-1800），冷节点首次拉大镜像时调高可避免 `error_code=SandboxReadyTimeout`，与 `--max-life`（存活时长）无关。`--shm-size` / `--devices` 已随服务端 shmSize/devices 下线移除） |
 | `delta-cli sandbox extend <id> --max-life N` | **动态延长运行中** sandbox 的 max-life（N 必须大于已存活时长且 ≤10080；新的到期时间必须晚于当前到期时间——**只能延长，不能缩短**；提前回收用 `kill`/`finish`；`--no-auto-cleanup` 沙箱无需续期）；不带 `--max-life` 时查询当前生命周期（已存活/剩余/到期时间）；`status` 输出含 `data.lifecycle` 生命周期摘要（已存活/剩余/到期；生命周期接口不可用时省略） |
 | `delta-cli sandbox connect <id>` | 连接 sandbox |
 | `delta-cli sandbox status <id>` | 查看 sandbox 状态；返回 `expires_at` / `reclaim_source`，已结束的沙箱仍可查询并带 `termination_reason` / `termination_remark` / `terminated_at`（如 `max_life_exceeded` / `platform_expired`（平台按 expires 回收）/ `platform_failed`（Pod 失败）/ `platform_terminated`（其它远端终止）/ `platform_gone`（远端对象已不存在）/ `user_killed` / `user_finished`；底层 k8s reason 见 `termination_remark`） |
-| `delta-cli sandbox finish <id> [--no-wait]` | 保存结果并销毁；销毁是**服务端任务**，响应含 `request_id`/`operation_status`（`--no-wait` 立即返回 `pending`，断线后任务继续，可用 `sandbox operation <request_id>` 对账） |
-| `delta-cli sandbox kill <id> [--no-wait]` | 销毁 sandbox（不保存结果）；响应含 `request_id`/`operation_status`，中断或网络报错后可用 `sandbox operation` 查询真实终态 |
+| `delta-cli sandbox finish <id> [--results <JSON对象>] [--no-wait]` | 可提交结构化结果并销毁。若要保留文件，请先下载并验证。`--no-wait` 仅等待提交。 |
+| `delta-cli sandbox kill <id> [--no-wait]` | 销毁沙箱。与 `finish` 一样，共享工作区写回取决于镜像和后端，需单独核对回执。 |
 | `delta-cli sandbox operation [request_id] [--sandbox-id <id>] [--operation create\|destroy] [--limit N]` | 查询服务端操作账本：带 `request_id` 查单条，否则按条件列出最近的创建/销毁记录（终态、时间、原因），用于计费与资源对账；失败记录附带 `diagnostics` 摘要（`error_code`/`stage`/`hint`/`provider_label`），无需解析嵌套的 `result` |
-| `delta-cli sandbox run <id> --command "..." [--timeout <秒>] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` | 同步运行命令。默认（`--format sse`）把 SSE 原始 `data:` 帧透传到 stdout，无末尾信封，`exit_code`/`log_file`/`stdout_tail`/`duration_seconds` 在 `complete` 帧；`--format json`（或 `--json-result`）只输出**一个** JSON 信封，`data` 含 `execution_id`/`finished`/`exit_code`/`stdout_tail`/`stderr_tail`/`stdout_size`/`stderr_size`/`log_file`/`duration_seconds`/`result_summary`，失败时为 `{ok:false,error,data}` 且进程非零退出；`--summary`/`--artifacts` 仅旧服务器回退路径生效。**退出码语义**：命令非零退出 → `error.type=command_failed`，进程退出码 **8**；命令已结束但**退出状态不可知**（流在 `complete` 帧前中断、或只有 error 帧）→ `error.type=unknown_execution_state`，进程退出码 13，**绝不会合成成功** |
+| `delta-cli sandbox run <id> --command "..." [--timeout <秒>] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` | 同步运行，默认透传 SSE。`--format json` 或 `--json-result` 输出一个 JSON 信封。已确认命令非零退出时 CLI 退出 8，无法确认执行结果时退出 13。`--summary` 和 `--artifacts` 仅用于旧服务端回退路径。 |
 | `delta-cli sandbox run-bg <id> --command "..." [--timeout <秒>] [--wait] [--cancel-on-timeout] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` | 后台运行命令；不加 `--wait` 立即返回 `{execution_id, sandbox_id}`（`--format json` 时为统一结果对象，`finished=false`）；加 `--wait` 通过 SSE 实时流跟随（默认透传原始 `data:` 帧）；`--format json` 时只输出一个与 `sandbox run --format json` 相同结构的信封。**等待超时** → `error.type=timeout`、进程**非零退出**，`error.details` 保留 `sandbox_id`/`execution_id`/`remote_state`（`not_cancelled`/`cancelled`/`cancel_failed`）以便事后查询或取消；`remote_state=not_cancelled` 表示**只是本地停止等待，远端命令可能仍在运行**。默认不取消远端命令，加 `--cancel-on-timeout` 才会下发取消（取消失败时报 `cancel_failed`） |
 | `delta-cli sandbox logs <id> [--execution-id <eid>] [--tail N --grep <pattern> --context N] [--stream]` | 查看后台日志（`--execution-id` 可省略：省略时按 sandbox 维度查询、服务端走 ES，返回按 execution_id 分组的数组）；默认返回 `stdout_tail`（约 800 字节）+ `stderr_tail`（约 200 字节）+ `stdout_size`/`stderr_size`；`--tail/--grep/--context` 过滤两路输出；`--stream` 实时跟随（SSE） |
 | `delta-cli sandbox cancel <id> --execution-id <eid>` | 中断后台命令 |
-| `delta-cli sandbox read <id> --path <path> [--output <本地路径>] [--tail N] [--grep <pattern>] [--offset N] [--limit N] [--context N] [--max-bytes N] [--parse-json]` | 读取容器内文件；`--output <path>` 保存到本地；`--tail/--grep` 过滤。**整份拷贝（不带 `--tail/--grep/--offset/--limit/--max-bytes`）走分块下载通道，字节精确**（二进制安全，响应含 `byte_exact:true`/`integrity:"sha256"`/`digest_verified`）；带上述过滤参数时，过滤作用在**原始字节**上，落盘结果是原文件的字节精确切片（`byte_exact:true`/`integrity:"sha1"`）。**直接输出到 stdout 时**：文本文件给 `content`（严格解码，`byte_exact:true`）；**非 UTF-8 文件不给 `content`**（有损预览会误导），精确原始字节放在 `content_base64`（base64 解码即为原文件），并标记 `byte_exact:true`。仅当服务端不支持该协商时才会退回有损文本（`integrity:"text_decoded"`）。`--output` 指向已存在的本地目录时，文件按自身文件名写进该目录（等同 `cp file dir/`）|
-| `delta-cli sandbox pull <id> --source <沙箱路径> --target <本地路径> [--pattern <glob>] [--concurrency N] [--no-resume] [--no-verify]` | 从沙箱拉取文件/目录到本地（mirror of `upload`，flag 方向相反：source=远程，target=本地）。**目录始终递归**（`--recursive` 仅为兼容保留，无需再加）；走**分块下载**通道：二进制安全、端到端 **sha256** 校验（响应含 `digest_verified`）、**可断点续传**（`.delta.part`）、多文件/多块**并行**传输（`--concurrency`，默认 4），因此不受单条命令 300s 超时限制。服务端公开的上限随每次响应返回（`limits`）：块大小 4 MiB（最大 16 MiB）、单文件最大 100 GiB、每块超时 120s、整文件摘要超时 600s。`--no-resume` 忽略残留的 `.delta.part`，`--no-verify` 跳过沙箱侧 sha256 比对。**载荷按原始字节直传**（服务端支持时走二进制端点，不再被 base64 撑大 4/3），旧服务端自动回退；**分块必须连续覆盖整个文件**，有缺口或被中断的下载直接报错，不会被当成成功结果。`--target` 指向已存在的本地目录时，文件按自身文件名写进该目录（等同 `cp file dir/`） |
+| `delta-cli sandbox read <id> --path <path> [--output <本地路径>] [--tail N] [--grep <pattern>] [--offset N] [--limit N] [--context N] [--max-bytes N] [--parse-json]` | 直接读取时返回 `content` 或 `content_base64`。组合过滤时先用 `--tail` 选取末尾行，再用 `--grep` 和 `--context` 筛选，最后从筛选结果跳过 `--offset` 字节。`--limit` 和 `--max-bytes` 同时指定正数时取较小值。非 UTF-8 字节以及切断多字节字符的范围使用 Base64。过滤后 `size` 和 `sha1` 对应实际返回的字节。旧版 CLI 可能仍返回完整 Base64 和原文件摘要。`--output` 将选中内容写入本地，旧服务端仅返回有损文本时会提示 `byte_exact=false`。整份文件通过 `--output` 分块下载，核对 `digest_verified`。目标为已有目录时沿用文件名。 |
+| `delta-cli sandbox pull <id> --source <沙箱路径> --target <本地路径> [--pattern <glob>] [--concurrency N] [--no-resume] [--no-verify]` | 从沙箱拉取文件/目录到本地（mirror of `upload`，flag 方向相反：source=远程，target=本地）。**目录始终递归**（`--recursive` 仅为兼容保留，无需再加）；走**分块下载**通道：二进制安全、端到端 **sha256** 校验（响应含 `digest_verified`）、**可断点续传**（`.delta.part`）、多文件/多块**并行**传输（`--concurrency`，默认 4），因此不受单条命令 300s 超时限制。服务端公开的上限随每次响应返回（`limits`）：块大小 4 MiB（最大 16 MiB）、单文件最大 100 GiB、每块超时 120s、整文件摘要超时 600s。`--no-resume` 忽略残留的 `.delta.part`，`--no-verify` 跳过沙箱侧 sha256 比对。**载荷按原始字节直传**（服务端支持时走二进制端点，不再被 base64 撑大 4/3），旧服务端自动回退；**分块必须连续覆盖整个文件**，单文件分块缺失或中断会报错。目录下载还需逐项检查回执和本地文件。`--target` 指向已存在的本地目录时，文件按自身文件名写进该目录（等同 `cp file dir/`） |
 | `delta-cli sandbox write <id> --path <path> --source <本地路径>` | 写入文件。**二进制安全**：内容按原始字节直传（服务端支持时走二进制端点，旧服务端自动回退到 base64），CLI 同时声明 `size`/`sha256`，服务端在落盘前核对，不匹配直接拒绝；响应含 `server_sha256`/`sha256`/`size`/`size_verified`。超过 32 MiB 的 `--source` 走流式上传通道，不整份读入内存 |
 | `delta-cli sandbox write-multiple <id> --entry <远程路径>=<本地路径>` | 批量写入，部分失败时返回非零退出码并保留逐项回执 |
 | `delta-cli sandbox ls <id> --path <path>` | 列出目录（路径是文件或不存在时给出明确报错，而不是笼统的上游失败） |
@@ -333,19 +341,19 @@ Skill 文档 `skills/delta-science/references/qe.md` 与
 
 ## 输出格式
 
-所有命令返回统一的 JSON envelope：
+多数命令返回单个 JSON 信封。`sandbox run`、`sandbox run-bg --wait` 默认使用 SSE，`sandbox logs --stream` 也会输出事件流。流式输出可能在事件后追加错误信封，等待超时还可能先输出 `ok=true` 的快照。请读到进程退出再判断结果。自动化执行命令时可使用 `--format json`。
 
 ```json
-// 成功
-{"ok":true,"data":{"id":"sb-xxx","status":"running"}}
+{"ok":true,"data":{"sandbox_id":"sb-xxx","status":"running"}}
+```
 
-// 错误
+```json
 {"ok":false,"error":{"type":"auth","message":"not authenticated","hint":"run 'delta-cli auth login'","request_id":"create_a1b2c3"}}
 ```
 
 `error.hint` 给出可执行的下一步（创建失败时会说明具体原因，例如「镜像未在目标节点缓存，重试或换一个已缓存该镜像的 GPU 型号」），`error.request_id` 用于在服务端日志中定位同一次失败。对于新服务端，创建失败时 `error.details` 还会携带结构化诊断（`diagnostics_version`/`stage`/`retryable`/`suggested_actions`，以及嵌套的 `details`，如 `suggested_gpu_types`、`provider_label`）；当客户端没有对应错误码的提示表时，会优先采用服务端下发的 `hint`。
 
-业务错误与幂等成功还会带 `data.error_code`（如 `sandbox_not_found` / `sandbox_already_gone` / `expose_not_found` / `port_pool_exhausted` / `upstream_unavailable`）。CLI 优先按该码选择 `error.type` 与 `hint`，不依赖服务端文案；分支判断请用 `error.type` / `data.error_code`，不要匹配 message 文本。
+先按 `error.type` 和进程退出码判断结果。业务错误码可出现在 `error.details.error_code`，幂等成功等回执可带 `data.error_code`。出错时仍可能返回 `data` 供恢复使用。避免依赖 `message` 文本。
 
 错误类型及退出码：
 
@@ -361,7 +369,7 @@ Skill 文档 `skills/delta-science/references/qe.md` 与
 | internal | 10 | 客户端内部错误 |
 | timeout | 11 | `run-bg --wait` 本地等待超时（远端命令可能仍在运行，见 `error.details`） |
 | content_integrity_mismatch / content_size_mismatch | 12 | 文件传输校验失败（sha256 或字节数不符） |
-| unknown_execution_state | 13 | 命令已结束但退出状态不可知（**绝不合成成功**） |
+| unknown_execution_state | 13 | 无法确认执行结果，命令可能仍在运行。保留执行 ID，使用 `sandbox logs <id> --execution-id <eid>` 核对 |
 
 ## AI Agent Skills
 
@@ -369,10 +377,10 @@ delta-cli 内置 AI Agent 操作手册（Skills），帮助 Claude Code 等 AI �
 
 ```bash
 # 安装仓库中的全部 Skills
-npx skills add delta-infra/delta-infra-cli -y -g
+npx skills add yzailab/delta-infra-cli -y -g
 
 # 只安装统一 Science Skill
-npx skills add delta-infra/delta-infra-cli -s delta-science
+npx skills add yzailab/delta-infra-cli -s delta-science
 ```
 
 Skill 文件位于 `skills/` 目录：

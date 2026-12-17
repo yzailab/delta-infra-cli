@@ -22,9 +22,7 @@ To let the skill generate `RESULT:` consistently and avoid asking an LLM to summ
 {"status":"ok","key_metric_1":"value_1","key_metric_2":123}
 ```
 
-> On the SSE path, the **complete frame for `sandbox run` / `run-bg --wait` already includes `result_summary`** (the CLI detects a valid JSON object in the last 50 lines of stdout and injects it, so there is no need to read and parse it manually). The script author only needs to ensure that the last line of stdout is valid JSON; the skill can then take `result_summary` directly from the complete frame. Only if the complete frame lacks this field (because there is no valid JSON at the end) should it fall back to `sandbox read` to read the `log_file` and scan backwards. `--summary` enrichment (including hints) still takes effect only on the legacy-server fallback path.
-
-The skill extracts this as the `summary` in `result.json`, then generates `result_summary` and the final `RESULT:` line.
+Treat `result_summary` as a candidate. The CLI can pick an intermediate JSON object from the last 50 lines. Validate the [final fields](../SKILL.md#general-structured-output-convention) against the task after confirming execution. Check the matching log if the summary is missing or ambiguous. Use [background recovery](lifecycle.md#recover-a-background-command) if execution is uncertain.
 
 **Do not** output marker lines such as `FINAL_ANSWER: ...` or use a `final_answer` field in the JSON. Semantic fields in the summary (such as `output`, `result`, `generated_text` and `final_accuracy`) are enough to express the result.
 
@@ -49,13 +47,9 @@ Notes:
 - Do not include full code expressions such as `torch.cuda.is_available()` in the request; the host may mistake them for a `.cuda` file commitment. The corresponding plan step should still declare `.json` output using the template above.
 - We recommend that the script print one line of structured JSON at the end of `stdout`, for example:
   ```json
-  {"torch_version":"2.7.0+cu128","cuda_available":true,"device_count":1,
-   "device_name":"NVIDIA GeForce RTX 3090","tensor_op":"[101.0]",
-   "memory_before_mb":{"allocated":0,"reserved":0,"max_allocated":0},
-   "memory_after_mb":{"allocated":0.0005,"reserved":2.0,"max_allocated":0.001}}
+  {"status":"ok","torch_version":"2.7.0+cu128","cuda_available":true,"device_count":1,"device_name":"NVIDIA GeForce RTX 3090","tensor_op":"[101.0]"}
   ```
-- The skill takes this JSON from the `complete` frame's `result_summary` as the `summary` in the local `result.json` (falling back to reading `log_file` only when the complete frame lacks it), then outputs only one `RESULT: ...` line.
-- The full raw `nvidia-smi` output remains in the sandbox `log_file`.
+- Check the requested CUDA properties. Save the verified summary in `result.json`. Pull and verify any requested raw logs before cleanup.
 
 ## 2. Run a script the user already has
 
@@ -83,10 +77,10 @@ In a GPU sandbox, run a training script (for example, PyTorch-based MNIST traini
 
 Notes:
 
-- Training logs can be long; do not have the skill read the entire log and then summarise it. Have the script output the key metrics itself.
+- Submit training once with `delta-cli sandbox run-bg <id> --command "python <wd>/train.py" --timeout 7200 --wait --format json`. Set a sandbox lifetime that covers startup and training. On a wait timeout, use the returned execution ID to follow the same run. A submission timeout without an ID calls for checking existing logs or output markers before any retry.
 - We recommend that the script finish by printing: `{"status":"ok","epochs":10,"final_loss":0.023,"final_accuracy":0.992,"model_file":"<wd>/model.pt"}`
-- The skill extracts this as the `summary` in `result.json`, then outputs `RESULT: exit_code=0, status=ok, epochs=10, ...`.
-- To save the complete model file, use `sandbox read` or `sandbox upload` as needed; the model file is outside the scope of the `result.json` summary.
+- Save the structured summary locally. If the user needs the model, run `delta-cli sandbox pull <id> --source <wd>/model.pt --target <local-path>` and [verify the downloaded file](lifecycle.md#verify-downloads) before cleanup. A sandbox path in a summary alone cannot preserve the model.
+- Include any failed transfer or unresolved cleanup in the final summary. Do not present a remote path as a saved local file.
 
 ## 5. General data processing
 
@@ -97,7 +91,7 @@ In the sandbox, run a data-processing command that reads <wd>/input.csv and writ
 Notes:
 
 - We recommend that the script finish by printing: `{"status":"ok","input_rows":10000,"output_rows":9876,"output_file":"<wd>/output.csv"}`
-- The skill extracts this as the `summary` in `result.json`, then outputs `RESULT: exit_code=0, status=ok, input_rows=10000, output_rows=9876, output_file=<wd>/output.csv`.
+- Save the summary in `result.json`. For a requested CSV deliverable, pull `<wd>/output.csv` and [verify the local copy](lifecycle.md#verify-downloads) before releasing the instance.
 
 ## 6. Model inference (Qwen / LLM / vision, etc.)
 
@@ -123,17 +117,16 @@ Notes:
 - Describe tasks in natural language where possible; the skill handles the full code internally.
 - Mention extensions such as `*.py` / `*.json` / `*.csv` explicitly in the request only when the skill will actually create a file.
 - Do not use phrasing such as `The script should output...` that puts a code fragment immediately after a commitment verb.
-- **Task completion is determined by the execution result, not by the presence of a script file.** The Planner and skill should both treat the creation of the local `result.json` as the completion criterion. `required_outputs` must declare `.json`; do not declare only `{"kind": "file"}`.
+- The Planner declares `.json` in `required_outputs`. Record the actual execution and cleanup outcomes in the local `result.json`. Creating a script or a result file alone cannot demonstrate success.
 - **Do not include complete code blocks or host-file-path concepts in `skill_request`** (such as `@ROOT/...` or `/Users/...`). The script should be written to the sandbox working directory (`/workspace/{user_id}/{sandbox_id}/...`) with `delta-cli sandbox write <id> --source <filename>`.
 
 ## Local `result.json` content contract
 
-- **Preferred SSE path (recommended, one step):** The **complete frame for `sandbox run` / `run-bg --wait` includes `result_summary` directly** (the CLI injects detected trailing JSON from stdout), so the skill can extract it from the complete frame without reading and parsing the log.
-- **Preferred path for automation:** add `--format json` (same as `--json-result`) and the CLI emits a single envelope; read `data.exit_code` / `data.result_summary` / `data.stdout_tail` directly, without parsing multiple frames or reassembling stdout (newlines are preserved). On failure `data` is still present (`{ok:false,error,data}`).
-- **SSE fallback path:** If the complete frame lacks `result_summary` (there is no valid JSON at the end of stdout), `delta-cli sandbox read <id> --path <log_file>` reads the run-envelope log file, then scans backwards through stdout to extract trailing JSON. The `log_file` path comes from the SSE `complete` frame (the CLI fills it in if needed) or the `sandbox logs` snapshot (after `finished=true`).
-- **Polling fallback path:** When `run` / `run-bg --wait` falls back to polling — the server has no `/logs/stream` endpoint, **or the SSE stream drops mid-flight with a network error after `execution_id` is known** — it returns a `CommandResult` envelope whose `data.result_summary` field can be reused directly. A dropped stream does not mean the command failed; the remote command may still be running.
+- For automation use `--format json` with `run` or `run-bg --wait`. Check `ok` and the process exit code. Preserve the original error and known IDs. For work spanning turns, submit once without `--wait` and keep the execution ID.
+- With SSE read through process exit, including any envelope after the frames. Follow [stream recovery](lifecycle.md#recover-a-background-command) for a missing terminal result.
+- For a missing or ambiguous summary, inspect the matching `log_file` if available. Check the execution identity and final task fields as described in the [full lifecycle](../SKILL.md#full-lifecycle).
 - The local `result.json` is a **concise summary** for host deliverable validation, not a complete log archive.
 - It must include the `result_summary` field, with content matching the final `RESULT:` line, so the Runner can read the conclusion directly.
 - Write only the key fields (`exit_code`, `finished`, `summary`, `result_summary`, `error`). **Do not** add fields such as `final_answer`.
 - Do not put the full raw `stdout` in `result.json`; the host's `read_file` preview would be truncated, and the Runner might mistake this for a truncated file.
-- Keep the full raw output in the sandbox `log_file` and use `sandbox read` to inspect it when needed.
+- Pull any required raw output before releasing the sandbox. A historical log query may omit the original output.

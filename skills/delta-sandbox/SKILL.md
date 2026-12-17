@@ -1,6 +1,6 @@
 ---
 name: delta-sandbox
-description: "Run any command or script in a Delta Sandbox Linux container. Use it for sandbox-based tasks such as training, inference, compilation and data processing, supporting Python / Node.js / Go / Java / Rust and other runtimes. All tasks use the same output convention: the command prints structured JSON at the end of stdout; on the SSE path the CLI detects trailing JSON in stdout and includes it as `result_summary` in the complete frame, and the skill only needs to scan backwards through `log_file` if it is missing (on older servers, the CLI automatically extracts it as `data.result_summary` via `--summary` on the fallback path). When the Planner calls this skill, declare `[{kind: 'file', extensions: ['.json']}]` in `required_outputs` for the plan step. Describe commands in requests with neutral verbs (run/execute); use verbs such as create/write/save, with a file extension, only when a file will actually be written. Route authentication/configuration/permission errors to delta-shared."
+description: "Run any command or script in a Delta Sandbox Linux container. Use it for sandbox-based tasks such as training, inference, compilation and data processing, supporting Python / Node.js / Go / Java / Rust and other runtimes. Validate the command outcome and final structured output, verify required downloads before cleanup, then save the conclusion in result.json and return a single RESULT: line. When the Planner calls this skill, declare `[{kind: 'file', extensions: ['.json']}]` in `required_outputs` for the plan step. Describe commands in requests with neutral verbs (run/execute); use verbs such as create/write/save, with a file extension, only when a file will actually be written. Route authentication/configuration/permission errors to delta-shared."
 metadata:
   requires:
     bins: ["delta-cli"]
@@ -33,44 +33,33 @@ metadata:
 ## Mandatory rules (breaking any of these makes the task a failure)
 
 1. **You must use delta-cli**: perform all sandbox operations with `delta-cli sandbox <subcommand>`. **Do not** call the HTTP API directly with Python (`urllib`/`httpx`/`requests`) or any SDK. delta-cli provides typed error output (`error.type`), the only reliable way for an AI agent to interpret errors.
-2. **You must destroy the sandbox**: after each successful `sandbox create`, you **must** run `sandbox kill <id>` or `sandbox finish <id>` to destroy it before the current task's final `step_finish`. Failing to destroy it counts as task failure.
-3. **Destroy it even after an error**: if a command inside the sandbox fails, times out or reports an error, you **must still** run `sandbox kill <id>`. An error is no reason to skip cleanup.
+2. **Release the sandbox created for this task** with `sandbox kill <id>` or `sandbox finish <id>`. First [verify required downloads](references/lifecycle.md#verify-downloads). A directory pull can return `ok=true` with zero or missing files. Recover missing artifacts before cleanup. Check the [destroy receipt](references/lifecycle.md#confirm-destruction) before reporting cleanup.
+3. **Handle errors before cleanup**. A timeout or an unavailable log can leave a command running. Recover its outcome or cancel it if appropriate. If file recovery fails, report missing files and the sandbox ID. Respect any user instructions to retain the sandbox. Otherwise release resources at task end once recovery is exhausted. If release cannot be confirmed, report the outstanding sandbox and request IDs.
 4. **Do not rely on external cleanup**: sandboxes **do** have automatic reclamation, but it does not replace destroying them yourself.
    - The default `--max-life` is 30 minutes. On private compute the timer starts when the create request is accepted and the platform reclaims the sandbox; on third-party compute it starts when the sandbox is ready, and the server-side cleanup reclaims it at max-life plus up to 10 minutes of grace.
    - The platform may still reclaim a sandbox early (cluster eviction, node failure, etc.; `termination_reason` is `platform_expired` for platform-side expiry, `platform_failed` for a failed Pod, `platform_terminated` for other remote termination, or `platform_gone` when the remote object no longer exists — read `termination_remark` for the underlying reason).
    - **Automatic reclamation does not write back to OSS**, so artifacts that were not pulled are lost.
-   - Without `kill`, the sandbox keeps occupying GPU resources until it expires, and the reclamation time cannot be used to preserve results. When the task ends you must still run `kill` / `finish` explicitly (only `finish` writes back to OSS).
+   - Shared workspace sync depends on the image and backend. Pull important files before either destroy command. An accepted request or a missing write-back receipt cannot guarantee persistence.
 5. **Complete synchronous tasks in one command; background tasks may span turns**:
-   - Synchronous mode (`sandbox run`): complete the full lifecycle from `create` to `kill` in the same execution. Do not retain a sandbox across tasks.
-   - Background mode (`sandbox run-bg`): you may report `sandbox_id` and `execution_id` to the user during the current execution, then retrieve the result in a later turn with `sandbox status` and `sandbox logs`. You must still run `sandbox kill` when the task is complete.
-6. **Do not create duplicates**: only one sandbox may be active for the same task. If a command needs retrying, reuse the existing `sandbox_id` where possible. If a new sandbox really is needed, first run `sandbox kill <old_sandbox_id>` and confirm that the old instance has been destroyed before running another `sandbox create`. You may use `delta-cli sandbox list` to find and **clean up leftovers** from an interrupted previous task, but **do not** use `list` to get around the rule that only one sandbox may be kept for the same task.
+   - For synchronous `sandbox run` tasks, complete creation, execution, result collection and release in the same turn.
+   - Background mode (`sandbox run-bg`) may span turns. Keep the sandbox and execution IDs to resume the same command with `sandbox logs`. Release the sandbox when the task ends.
+6. **Do not create duplicates**. Keep one sandbox per task. Save a unique `--idempotency-key` before submitting each new logical create. For a lost response, `pending` or `uncertain`, [reconcile the original request](references/lifecycle.md#recover-a-create) before considering another create. Reuse an active instance for the task. Never destroy an unrelated instance found through `list`.
 
 7. **Long tasks must run in the background**: for tasks expected to take over 60 seconds (for example, model downloads, training, fine-tuning, long inference runs or large-scale data processing), submit a background task with `delta-cli sandbox run-bg <id> --command "..." --timeout <seconds>`. Do not use synchronous `sandbox run`.
 
-    **Recommended: one tool call, wait for completion**:
-   ```bash
-    delta-cli sandbox run-bg <id> --command "<command>" --timeout <seconds> --wait
-   ```
-    The CLI follows output in real time over SSE (`/logs/stream`) and passes each raw SSE frame (`data: {...}`) through to stdout, as with `curl -N`. The JSON `type` field identifies each frame: `init` (with `execution_id`), `stdout`, `stderr`, `error` or `complete`. The command ends when `complete` arrives. **The CLI fills in fields in the complete frame**: the server supplies `exit_code`/`execution_id`/`error`; the CLI adds the accumulated streamed `stdout`/`stderr`, a recovered `log_file` as a fallback, and a trailing-JSON `result_summary` when it detects a valid JSON object in the last 50 lines of stdout. Use `exit_code` in the `complete` frame to determine success. **If the command exits non-zero or reports an error, the CLI appends an `error.type: command_failed` envelope and exits with a non-zero code (process exit code 8)**; the envelope's `message` includes the end of stderr, which makes it easier to use with `&&`, branch on `error.type` and scan the failure reason. The CLI also best-effort appends the stderr tail to the `message` of a `type:"error"` frame; it does not append an envelope on success. If no `complete` frame arrives within `--timeout` (300s by default, serving as both the server command timeout and the client wait deadline), the CLI appends a snapshot envelope with `finished=false` after the frames already passed through, indicating that the command is still running — the invocation itself then exits non-zero with `error.type: timeout` (process exit code 11); `error.details.remote_state` tells whether the remote command was cancelled. After `finished`, full stdout is written to `log_file` inside the sandbox (default: `/workspace/{user_id}/sandbox_logs/delta-result-{sandbox_id}-{execution_id}.json`; use the server-returned `log_file` field as authoritative). To read the full output, use `sandbox read <id> --path <log_file>` (the trailing JSON summary is already in the complete frame, so this is usually unnecessary). **`--summary`/`--artifacts` enrichment, including hints, is available only on the polling fallback path** (the CLI falls back to polling every 5s and returns a `CommandResult` envelope when the server lacks the `/logs/stream` endpoint, **or when the SSE stream drops mid-flight with a network error after `execution_id` is known**). A dropped stream is not a command outcome: the remote command may still be running, so the CLI reconciles it by polling instead of failing; only non-network stream errors fail immediately. Use `execution_id` for later `sandbox logs` or `cancel` calls.
-
-    **For automation: `--format json` (same as `--json-result`)** — emits no `data:` frames, just **one** JSON envelope, so you can parse `data` directly instead of stitching stdout frames together:
+   **For automation**, choose one of these commands according to the expected duration. Each emits one JSON envelope.
 
    ```bash
+   # Short task
    delta-cli sandbox run <id> --command "<command>" --timeout <seconds> --format json
+   # Long task
    delta-cli sandbox run-bg <id> --command "<command>" --timeout <seconds> --wait --format json
    ```
 
-   The `data` fields have the same names and meaning as in the `complete` frame: `execution_id`, `finished`, `exit_code`, `stdout_tail`, `stderr_tail`, `stdout_size`, `stderr_size`, `log_file`, `duration_seconds` and `result_summary`. `stdout_tail`/`stderr_tail` are the last 2000 characters of the accumulated streamed output (newlines preserved), so there is no need to aggregate the `stdout` frames. When the command exits non-zero the CLI emits `{"ok":false,"error":{...},"data":{...}}`, where `data` is the same object (including `exit_code`), and the process exit code is 8. This mode shares field semantics with SSE mode, so you can switch between them at any time.
-
-    **Live following / manual polling (when you need intermediate progress)**:
-    `sandbox logs <id> --execution-id <exec_id> --stream` follows the task in real time (SSE), passing each raw `data:` frame through to stdout until the `complete` event, with no trailing envelope (`--stream` requires `--execution-id`). Without `--stream`, `sandbox logs <id> --execution-id <exec_id>` returns a snapshot envelope. You may omit `--execution-id`; if omitted, the server queries only by sandbox and automatically uses ES (Elasticsearch) because `sandbox_id` and `execution_id` were not both supplied (it returns an **array** aggregated by execution ID rather than a single snapshot object):
-    - `finished=true` and `exit_code=0` → complete
-    - `finished=true` and `exit_code!=0` → failed
-    - `running=true` → still running
-
-    **Troubleshooting**: if `running=true` for three consecutive checks, `stderr_tail`/`stdout_tail`/`cursor` have not changed, and more than 60 seconds have passed since submission, use `sandbox status <id>` to check whether the sandbox is alive. Note: `cursor` has no `omitempty` and is always present in the response, even when it is 0; `stderr_tail` retains only the **last 200 bytes** of stderr by default, while `stdout_tail` retains the **last 800 bytes** of stdout (`tailString(s, n)` is hard-coded in the CLI and truncates by byte; for ASCII this is n characters, while multi-byte UTF-8 may be cut off). `cursor=0` usually means the server has not yet read any stderr lines from the provider.
-
-    - After a background task succeeds, you must still destroy the sandbox as required by rules 2/3.
+   - For work that may span turns or outlive the caller, submit `run-bg` **without** `--wait`, save `data.execution_id` immediately and follow it with `sandbox logs <id> --execution-id <exec_id>`. Add `--stream` for live output. An empty sandbox-only log list is inconclusive.
+   - Check the process exit status, JSON `ok` and the matching execution. Require `finished=true`, numeric `exit_code=0` and no error. Treat `available=false` or `upstream_unavailable` as unknown. A nonzero exit indicates failure when confirmed. Recheck missing or conflicting evidence. An unchanged cursor alone cannot establish failure.
+   - With SSE, read through process exit. A timeout can emit an `ok=true` snapshot **before** the failure envelope. An error before `init` can leave no visible execution ID. See [stream and timeout recovery](references/lifecycle.md#recover-a-background-command) before retrying, cancelling or releasing the sandbox.
+   - A successful command can still produce only progress, an application error or incomplete output. Validate [the final task result](#general-structured-output-convention) separately.
 
 8. **Files are written to the sandbox working directory by default; do not use shell-variable paths**:
     - ✅ **Recommended**: `delta-cli sandbox write <id> --source train.py` (omit `--path` to write to `<working-directory>/train.py` by default)
@@ -81,35 +70,31 @@ metadata:
     - To find the sandbox working directory, run `delta-cli sandbox working-directory <id>` (returns `data.path`). When a script is used with `run`/`run-bg`, give its full path, such as `python <working-directory>/train.py`.
     - For small configuration files (< 20 lines), you may use `--data "..."`, but you must also pass `--path` (the path cannot be inferred from a filename). Use `--mode 755` to set file permissions.
 
-9. **Each `run-bg` creates a separate `execution_id`**: every call to `sandbox run-bg` returns a unique `execution_id`, which distinguishes background tasks. Save each returned `execution_id` and associate it with its task, then query each result with `sandbox logs <id> --execution-id <exec_id>`. Synchronous `sandbox run` does not need an `execution_id`; it returns the result directly.
+9. **Track each background submission separately**. Keep each returned `execution_id` with its `sandbox_id` and command. A missing ID leaves submission uncertain. Repeating `run-bg` can start another execution.
 
-10. **Use the available shell tool to run delta-cli commands directly; do not wrap `subprocess` in `python_repl`**
-    - `delta-cli` returns structured JSON. Running it directly in the available shell keeps its output clear and makes `log_file` extraction easier.
-    - ❌ **Do not** write `subprocess.run(['delta-cli', ...])` in `python_repl`. This mixes the output into a Python code block, making it harder to read and adding an unnecessary parsing step.
-    - ✅ **Correct**: run `delta-cli sandbox ...` directly with the available shell tool.
-    - Use `python3`/`python_repl` only when **parsing JSON**, for example, extracting `summary` from a `sandbox read` envelope and writing it to `result.json`.
+10. **Run `delta-cli` directly in the available shell.** Keep command output and exit status together. Use the host's JSON and file tools to interpret the response and save `result.json`. No local scripting runtime is required.
 
 11. **All code/data must enter the sandbox through `delta-cli sandbox write`**
-    - All scripts, configuration files and data files to be run in the sandbox **must** be written with `delta-cli sandbox write <id> --source <local-filename>`. By default, files go to that sandbox's working directory (`/workspace/{user_id}/{sandbox_id}/`, which you can query with `delta-cli sandbox working-directory <id>`), within the OSS sync scope and available for persistence after `kill`.
+    - All scripts, configuration files and data files to be run in the sandbox **must** be written with `delta-cli sandbox write <id> --source <local-filename>`. By default, files go to that sandbox's working directory (`/workspace/{user_id}/{sandbox_id}/`, which you can query with `delta-cli sandbox working-directory <id>`), within the shared workspace when sync is enabled.
     - Do not write a script to the host workspace and rely on synchronisation; files in the host workspace are not visible inside the sandbox.
     - This rule standardises the entry point as `sandbox write`; it does not depend on any particular host tool. Whatever file operation the host provides, the content must ultimately be sent into the sandbox.
 
 12. **A task is complete when the command has produced a result, not when a script file exists**
     - The deliverable for this skill is **a summary of the result after the command has run in the sandbox** (the local `result.json` and its `result_summary`), not the `.py`, `.sh` or other script itself.
-    - Writing a script to disk alone does not complete the task. Finish the full lifecycle—`write → run → read log_file → create result.json → kill sandbox`—before calling `step_finish`.
+    - Run the command, save its result and preserve requested artifacts before releasing the sandbox. Record the final outcome before `step_finish`.
     - Therefore, do not phrase `skill_request` as “write/save/create a file and run it”, which makes writing the file sound like the milestone. Ask directly to “run the command and return a result summary”.
 
 13. **`result.json` is required before completion**
     - Before calling `step_finish`, confirm that:
-      1. `delta-cli sandbox run` / `run-bg --wait` has returned with `finished=true` **and `exit_code` = 0**. `finished=true` alone is not a success signal — a command that fails still finishes. A non-zero exit is reported as `error.type: command_failed` (process exit code 8), an **unknown** exit status as `error.type: unknown_execution_state` (exit code 13), and a wait timeout as `error.type: timeout` (process exit code 11, with `sandbox_id`/`execution_id` in `error.details`); in all three cases the task has **not** succeeded — report the failure instead of claiming a result;
-      2. (By default) the `result_summary` in the SSE `complete` frame from `sandbox run` / `run-bg --wait` has been written to `result.json`; if it is missing (fallback), read `log_file` with `sandbox read` and parse it with Python.
-      3. `sandbox kill <id>` has been run to destroy the sandbox;
+      1. The result reflects the best verified state of the original execution. Only report success when rule 7's checks pass.
+      2. Save a verified task summary in `result.json`. If the CLI summary is missing or ambiguous, inspect the matching `log_file` when available. For failed or unresolved work, capture the error and any recovery IDs instead of inventing a summary.
+      3. The task's sandbox has been released using `kill` or `finish`, or a failed or unconfirmed release is explicitly reported.
       4. `final_response` consists of the single line `RESULT: <result_summary>`.
 
 14. **Avoid redundant checks and validation**
     - If `skill_request` or the user's request already specifies the image and resources, **do not** call `sandbox images` or `sandbox recommend` before `sandbox create`.
-    - After writing a file to the sandbox, it is enough to use `sandbox stat` (optionally) to confirm the size. **Do not** use `sandbox ls` plus `sandbox read` to read the file back to the host and verify its contents; that is an unnecessary round trip. (The `sandbox write` response already carries `server_sha256` and `size_verified`, so a local digest comparison is enough if the bytes matter.)
-    - Do not repeatedly poll with `sandbox status` after a successful `sandbox create`; the sandbox is ready as soon as create returns.
+    - Use `size_verified` and the reported digest when available. For a partial or uncertain write, check the affected path before repeating it. Skip redundant round trips for a verified transfer.
+    - Skip routine status polling for a fresh confirmed creation. On `replayed=true`, check `sandbox status <id>` once before use. Older servers can replay a successful create after the instance has ended.
 
 ## Request wording conventions
 
@@ -142,7 +127,7 @@ required_outputs:
     extensions: [".json"]
 ```
 
-The reason is that, after running a command, this skill reads `log_file` from the sandbox and writes a local `result.json`. The host's Phase-10B deliverable check uses OR semantics (any required extension satisfied by an actual file is enough); explicitly declaring `.json` prevents code tokens such as `torch.cuda` from being misread as a commitment to produce a `.cuda` file, avoiding duplicate execution caused by `VERIFICATION_FAILED`.
+The reason is that, after running a command, this skill writes a local `result.json`. The host's Phase-10B deliverable check uses OR semantics (any required extension satisfied by an actual file is enough); explicitly declaring `.json` prevents code tokens such as `torch.cuda` from being misread as a commitment to produce a `.cuda` file, avoiding duplicate execution caused by `VERIFICATION_FAILED`.
 
 ## Quick routing
 
@@ -154,31 +139,32 @@ The reason is that, after running a command, this skill reads `log_file` from th
 | View available images (image names) | `sandbox images [--cpu-only]` — returns `image_name` (public image name), `tags` (purpose tags), `description` (brief image description) and `supports_cpu_only` (whether the image can create a CPU-only sandbox with `--gpu 0`) for each image; when there are many, **choose an image that suits the task using `description` and `tags`** (for example, Pytorch → `PyTorch CUDA13 (GPU)`, vLLM → `vLLM …`, or check `supports_shared_workspace` when a shared workspace is needed). Use `--cpu-only` to list only images that accept `--gpu 0`. On new servers the entry may also carry `source` (always present), `provider_label` and `compatible_gpu_types` (GPU models the compute source currently offers) |
 | View platform compute inventory | `sandbox resources` — returns the platform's available GPUs, GPU memory and cores grouped by compute source: `compute_sources[].source` is `private` (private compute) or `third_party` (third-party compute); the shape of `gpu_types` varies by group (`private` includes `vgpu`/`core`/`memory_mib`; `third_party` includes `gpu_name`/`total_gpu_num`/`idle_gpu_num`). The compute backend is an internal detail and is selected automatically; it need not be specified. **This is platform inventory, not the current user's remaining hardware quota**; run `delta-cli quota` for the account's own limits (see "Account-level resource limits and GPU access" below). |
 | View the account's hardware quota and GPU access | `delta-cli quota` — effective limits, current usage and remaining amounts for GPU cards / GPU memory / CPU / memory / concurrent sandboxes / GPU trial duration, plus whether GPU is allowed, the provider, model and image allowlists, and the sub-account model denylist (`denied_gpu_types`). `null` means unlimited, `0` means zero quota; `per_sandbox` is the one-request ceiling, not the remaining amount. |
-| Get a resource recommendation | `sandbox recommend --cpu N --memory XGi [--gpu N] [--gpu-mem N]` (`--memory`/`--gpu-mem` accept g/m/G/M formats such as `1G`/`512M`; the CLI converts these automatically to Gi/Mi). On new servers the response may also include `source`, `gpu_type` and `provider_label`; `gpu_type` can be reused as `--gpu-type` |
+| Get a resource recommendation | `sandbox recommend --cpu N --memory XGi [--gpu N] [--gpu-mem N]`. For zero GPUs, select an image from `sandbox images --cpu-only`. Older servers may recommend GPU-only images. `estimated_price_per_hour` may be null. See [commands](references/commands.md) for optional pricing fields. |
 | List the current user's sandboxes | `sandbox list [--status <running/finished/killed/error>] [--start-time <ISO8601>] [--end-time <ISO8601>] [--sandbox-id <id>] [--days N]` |
 | **Lifecycle** | |
-| Create a sandbox | `sandbox create --image-name <image-name> [--cpu N --memory XGi --gpu N --gpu-mem N --gpu-type <model> --max-life M]`; `--memory`/`--gpu-mem` accept g/m/G/M formats (for example `1G`/`512M`, including lower-case forms), which the CLI converts to the server's `Gi`/`Mi` units; `--image-name` takes an image name (the `image_name` field returned by `sandbox images`, for example `"PyTorch CUDA13 (GPU)"`); the underlying image identifier is hidden from users. `--gpu-type` selects a GPU model (for example `"RTX 4090"` or `H100`); see `gpu_types[].gpu_name` in the output of `sandbox resources` for available models. If omitted, scheduling is automatic; on plans with a GPU-model allowlist this can auto-select a disallowed model, so pass `--gpu-type` explicitly (see "Account-level resource limits and GPU access" below). Add `--no-auto-cleanup` if you do not want automatic cleanup (only an explicit kill/finish destroys it). `--shared-workspace` defaults to true and enables a shared workspace; `supports_shared_workspace` in `sandbox images` indicates whether that compute source supports one. For quick tasks that do not rely on shared data, use `--shared-workspace=false` to skip workspace seeding/write-back. `--ready-timeout <seconds>` sets how long the server waits for the sandbox to become **ready during creation** (distinct from `--max-life`, which controls how long it lives afterwards). The default is 600s. It applies to **all compute sources** (private and third-party), and the accepted range is 10-1800s. Raise it when a cold node must pull a large image for the first time; otherwise creation can fail with `error_code=SandboxReadyTimeout`. **`--gpu 0` requires a CPU-capable image** (`supports_cpu_only=true` in `sandbox images`; list them with `delta-cli sandbox images --cpu-only`). |
-| Shared workspace (persistence across sandboxes) | `--shared-workspace=true` (the default) enables a shared workspace: when creating a sandbox, the platform **seeds** the user's workspace data into `/workspace/{user_id}`; on `kill`/`finish` it **writes the data back**, and the next sandbox receives it automatically, allowing files to be retrieved across sandboxes. **The only persistent directory is `/workspace/{user_id}`**. Files written elsewhere (`/tmp`, `/root`, custom directories, etc.) are lost when the sandbox is destroyed, so put any results you need to keep in this directory. ⚠️ Whether data persists across sandboxes depends on whether the platform detects a pre-installed `rclone` in the image at creation time: with rclone, seeding/write-back works; without it, those steps are skipped (data is not persisted across sandboxes, but creation still succeeds). If you are unsure whether an image includes rclone, write to `/workspace/{user_id}`, destroy the sandbox and create another to check. For quick tasks that do not rely on shared data, use `--shared-workspace=false` to skip seeding/write-back. |
+| Create a sandbox | `sandbox create --image-name <image-name> [--idempotency-key <key>] [--ready-timeout <seconds>] [--cpu N --memory XGi --gpu N --gpu-mem N --gpu-type <model> --max-life M]`; `--memory`/`--gpu-mem` accept g/m/G/M formats (for example `1G`/`512M`, including lower-case forms), which the CLI converts to the server's `Gi`/`Mi` units; `--image-name` takes an image name (the `image_name` field returned by `sandbox images`, for example `"PyTorch CUDA13 (GPU)"`); the underlying image identifier is hidden from users. `--gpu-type` selects a GPU model (for example `"RTX 4090"` or `H100`); see `gpu_types[].gpu_name` in the output of `sandbox resources` for available models. If omitted, scheduling is automatic; on plans with a GPU-model allowlist this can auto-select a disallowed model, so pass `--gpu-type` explicitly (see "Account-level resource limits and GPU access" below). Add `--no-auto-cleanup` if you do not want automatic cleanup (only an explicit kill/finish destroys it). `--shared-workspace` defaults to true and enables a shared workspace; `supports_shared_workspace` in `sandbox images` indicates whether that compute source supports one. For quick tasks that do not rely on shared data, use `--shared-workspace=false` to skip workspace seeding/write-back. `--ready-timeout <seconds>` sets how long the server waits for the sandbox to become **ready during creation** (distinct from `--max-life`, which controls how long it lives afterwards). The default is 600s. It applies to **all compute sources** (private and third-party), and the accepted range is 10-1800s. Raise it when a cold node must pull a large image for the first time; otherwise creation can fail with `error_code=SandboxReadyTimeout`. **`--gpu 0` requires a CPU-capable image** (`supports_cpu_only=true` in `sandbox images`; list them with `delta-cli sandbox images --cpu-only`). |
+| Shared workspace | `--shared-workspace=true` (default) requests seeding and write-back of `/workspace/{user_id}`. Support depends on the backend and a configured `rclone` in the image. Use `--shared-workspace=false` to skip sync. Pull required artifacts before cleanup. |
 | Extend the lifecycle | `sandbox extend <sandbox_id> --max-life N` — **dynamically extend** a running sandbox's max-life (**extension only** — the new lifetime must exceed the elapsed minutes and be ≤10080 and must push the expiry later, otherwise the server rejects it with `422`; use `kill`/`finish` for early cleanup; sandboxes with `--no-auto-cleanup` do not need renewal). Without `--max-life`, this command reports the current lifecycle (elapsed time, time remaining and expiry); `status` output includes a `data.lifecycle` summary (elapsed time, time remaining and expiry; omitted if the lifecycle endpoint is unavailable). |
 | Connect to a sandbox | `sandbox connect <id>` |
 | View status | `sandbox status <id>` |
-| Finish a sandbox | `sandbox finish <id> [--results '{...}']` |
-| Destroy a sandbox | `sandbox kill <id>` |
+| Finish a sandbox | `sandbox finish <id> [--results '<json-object>'] [--no-wait]` |
+| Destroy a sandbox | `sandbox kill <id> [--no-wait]`. A pending receipt requires follow-up. |
+| Check a create or destroy request | `sandbox operation [request_id]`. Use `data.status` for a single ledger entry. |
 | **Command execution** | |
-| Run a command synchronously (≤60s) | `sandbox run <id> --command "..." [--timeout <seconds>] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` (`--format json` = a single unified result envelope, recommended for automation). **A non-zero exit is reported as `error.type: command_failed` with process exit code 8; an unknown exit status is reported as `error.type: unknown_execution_state` with exit code 13 — the CLI never reports an unknown outcome as success** |
-| Run a command in the background (>60s) | `sandbox run-bg <id> --command "..." [--timeout <seconds>] [--wait] [--cancel-on-timeout] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]` (`--wait --format json` = a single unified result envelope). **If the wait times out the CLI exits with `error.type: timeout` (process exit code 11) and keeps `sandbox_id`/`execution_id`/`remote_state` in `error.details`; `remote_state: not_cancelled` means only the local wait stopped and the remote command may still be running — add `--cancel-on-timeout` to cancel it** |
-| View background logs | `sandbox logs <id> [--execution-id <exec_id>] [--tail N --grep <pattern> --context N] [--stream]` (`--execution-id` is optional; if omitted, query ES by sandbox only; only `--stream` requires it) |
+| Run a command synchronously (≤60s) | `sandbox run <id> --command "..." [--timeout <seconds>] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]`. Prefer JSON for automation. Check the [outcome and any dispatch error](references/lifecycle.md#recover-a-background-command). |
+| Run a command in the background (>60s) | `sandbox run-bg <id> --command "..." [--timeout <seconds>] [--wait] [--cancel-on-timeout] [--format sse\|json] [--json-result] [--summary/--no-summary] [--artifacts]`. Use `--wait --format json` for automation. Choose `--cancel-on-timeout` at submission only if interruption is intended. |
+| View background logs | `sandbox logs <id> [--execution-id <exec_id>] [--tail N] [--grep <pattern>] [--context N]` for snapshots. Use `sandbox logs <id> --execution-id <exec_id> --stream` separately for live output. |
 | Interrupt a background command | `sandbox cancel <id> --execution-id <exec_id>` |
 | **Tunnelling (port exposure)** | |
 | Expose a port publicly | `sandbox expose <id> [--port N]` — expose a service port inside the sandbox to the public internet and return `public_url` (`http://<host>:<remote_port>`, where the server randomly assigns `remote_port` from 20000–29999); **start the service before exposing it** (the server reports “service not ready” if its health check fails); `--port` defaults to 8700 (platform convention) |
 | List active tunnels | `sandbox exposes <id>` — list the public tunnels currently active for this sandbox; `data.sandbox_exists=false` means the sandbox is no longer running (the list is empty) — stop polling and create a new sandbox |
 | Reclaim a tunnel | `sandbox dispose <id> --port N` — explicitly reclaim a single tunnel (stop frpc and release the public port); killing the sandbox also reclaims all its tunnels. Disposing on an already-destroyed sandbox is an idempotent success (`data.already_gone:true`, `data.error_code:sandbox_already_gone`) |
 | **File operations** | |
-| Read a file | `sandbox read <id> --path <path> [--output <local-path> --tail N --grep <pattern> --offset N --limit N --context N --max-bytes N --parse-json]` — **byte-exact**: a full copy goes through the chunked download (sha256-verified) and a filtered copy is a byte-exact slice of the original. Printed inline, a text file gives `content`; a **non-UTF-8 file gives no `content`** — the exact bytes are in `content_base64` |
-| Pull a file/directory | `sandbox pull <id> --source <sandbox-path> --target <local-path> [--pattern <glob>] [--concurrency N] [--no-resume] [--no-verify]` — pull a single file or **recursively** pull a directory (directories are always recursive), over the **chunked** path: bytes move verbatim (no base64 inflation), binary-safe, sha256-verified, resumable and parallel (the reverse of upload: source=remote, target=local). A `--target` that names an existing local directory receives the file inside it, under its own name |
+| Read a file | `sandbox read <id> --path <path> [--output <local-path>] [--tail N] [--grep <pattern>] [--offset N] [--limit N] [--context N] [--max-bytes N] [--parse-json]`. Filtered `content_base64`, `size` and `sha1` describe the selected bytes. Older CLIs may return the full Base64 payload and digest. For those versions, pull and slice locally. |
+| Pull a file/directory | `sandbox pull <id> --source <sandbox-path> --target <local-path> [--pattern <glob>] [--concurrency N] [--no-resume] [--no-verify]`. Directories are recursive. For a file pulled into an existing directory, `data.target` includes its filename. [Verify downloads](references/lifecycle.md#verify-downloads) before releasing the sandbox. |
 | View the working directory | `sandbox working-directory <id>` (returns `data.path`, such as `/workspace/{user_id}/{sandbox_id}`) |
-| Write a file | `sandbox write <id> --source <filename>` (without `--path`, writes to the working directory by default); **every sandbox-side path** — `--path`, the remote part of `write-multiple --entry`, `upload --target`, `pull --source`, `run`/`run-bg --log-file` — is prefixed with the working directory when relative, while an absolute path is used as given. The content is **binary-safe** (raw bytes, with a base64 fallback for older servers) and the server verifies the declared `size`/`sha256` before writing, so the response's `server_sha256`/`size_verified` can be compared with the local file |
-| Write multiple files | `sandbox write-multiple <id> --entry <remote-path>=<local-path> [--entry ...]` |
+| Write a file | `sandbox write <id> --source <filename>` (without `--path`, writes to the working directory by default); **every sandbox-side path** — `--path`, the remote part of `write-multiple --entry`, `upload --target`, `pull --source`, `run`/`run-bg --log-file` — is prefixed with the working directory when relative, while an absolute path is used as given. See [write receipts](references/commands.md#file-operations) for size and digest checks. |
+| Write multiple files | `sandbox write-multiple <id> --entry <remote-path>=<local-path> [--entry ...]`. On partial failure inspect `data.files` and `data.errors` before retrying individual entries. |
 | Upload a directory | `sandbox upload <id> --source <local-directory> --target <sandbox-path>` |
 | List a directory | `sandbox ls <id> --path <path>` (defaults to `.`) |
 | File metadata | `sandbox stat <id> --path <path>` |
@@ -192,7 +178,7 @@ The reason is that, after running a command, this skill reads `log_file` from th
 
 **Per-sandbox resource limits**: cpu ≤ 512 / memory ≤ 1024Gi / gpu ≤ 64 / gpuMem ≤ 1024Gi. Requests above these limits fail quickly rather than hanging.
 
-**Creation timeout**: `--ready-timeout` (default 600s, range 10-1800s) bounds how long the server waits for a sandbox to become ready *during creation*, and applies to **all compute sources** (private and third-party). A sandbox that is created but never becomes ready fails with `error_code=SandboxReadyTimeout`, which usually means the image was not yet cached on the target node and the first pull exceeded the timeout. `--max-life` is unrelated: it caps the sandbox's lifetime after creation.
+**Creation timeout**. `--ready-timeout` (default 600 seconds, range 10–1800) bounds the server's readiness wait. A cold image pull can exceed it. `--max-life` controls lifetime and can include readiness time on private compute. Consult the operation record before retrying a timed-out create.
 
 ## Account-level resource limits and GPU access
 
@@ -253,88 +239,30 @@ Sub-accounts created by a parent account may have their own hardware allocation 
      e.g. `PyTorch GPU Image`) force a GPU and **cannot** be used with `--gpu 0`; the server rejects them with
      `ResourceSpecInvalid (field=resource.gpu)` and the hint "this image requires a GPU". Do **not** judge by
      the image name: some GPU-named images (e.g. `PyTorch CUDA13 (GPU)`) run CPU-only fine — rely on
-     `supports_cpu_only`. New catalog entries default to `false` (fail-closed), so an unmarked image is
-     GPU-only until an operator enables it.
+     `supports_cpu_only`. Use the capability reported by the current server.
+     Never infer CPU support from a GPU model or price in a zero-card recommendation.
    - **Images with evaluation dependencies preinstalled** (`taichi`/`pyproj`/`gymnasium`): e.g.
      `jidi_competition_cpu:20261109-v1` — suitable for CPU-only evaluation sandboxes without extra setup.
-2. **Create**: `delta-cli sandbox create --image-name <image-name> --cpu 2 --memory 8Gi --gpu 1 --gpu-mem 8000 --gpu-type "RTX 4090" --max-life 120`. **The returned JSON envelope contains `data.sandbox_id`, not `data.id`; all later commands must use this real `sandbox_id`.** (The sandbox is ready immediately after creation; there is no need to connect.) **The response echoes the requested image name/resources (the CLI fills in fields omitted by the server using the request values, while server values take precedence), so you can verify the resource configuration without calling status.** (The echoed image is its display name; the compute backend is auto-selected and surfaces only as a display label — `provider`/`provider_label` and `compute_source` may appear in responses but cannot be chosen.) **If this task already has a `sandbox_id`, do not create another; reuse it first.** This is a free-plan-safe example; increase CPU/memory/GPU only within the account-level limits above.
+2. **Create** with `delta-cli sandbox create --image-name <image-name> --cpu 2 --memory 8Gi --gpu 1 --gpu-mem 8000 --gpu-type "RTX 4090" --max-life 120 --idempotency-key <key>`. For a confirmed fresh creation, use `data.sandbox_id` directly. The CLI may fill missing image and resource fields from your request. The echoed fields alone cannot verify the actual allocation.
     - `--max-life` sets the sandbox's maximum lifetime in minutes; the default is 30. Increase it for long tasks so the sandbox is not reclaimed while a command is running.
     - **Match `--gpu-mem` (in MiB) to the model being run**: larger models and higher precision need more GPU memory; a large model in too little memory will cause an OOM. The example value 8000 (8GiB) is suitable only for small models. Estimate memory needs and increase it as appropriate before running a 7B/9B/13B model. **Meaning: `--gpu-mem` is GPU memory in MiB per card (`--gpu 2 --gpu-mem 8000` = 8000MiB per card, 16000MiB in total); `--memory` is the container's total CPU memory.**
     - **`--gpu-type <model>` (optional) selects a GPU model**: for example, `"RTX 4090"` or `H100`. This schedules the task on that GPU model. Use `sandbox resources` to see available models (`gpu_types[].gpu_name`). Specify a model only when the user explicitly requests one; otherwise, the system schedules automatically. **On a plan with a GPU-model allowlist (notably free), pass `--gpu-type` explicitly** — automatic scheduling can otherwise pick a disallowed model and fail with `TIER_GPU_TYPE_NOT_ALLOWED`.
     - `--no-auto-cleanup`: when this flag is set, the sandbox **will not be cleaned up automatically** (the create request is sent with no TTL, so platform TTL and the server's periodic cleanup are both skipped). It can be destroyed only by an explicit `sandbox kill`/`finish`, and `status` reports `expires_at`/`remaining` as null. Use this only when the task genuinely needs to survive past periodic cleanup; you must destroy it explicitly when the task is done to avoid leaking resources.
-    - **Do not repeatedly poll with `sandbox status` after a successful create**. The sandbox is ready as soon as `sandbox create` returns; use its returned `data.sandbox_id` directly for `write`/`run`. Extra polling adds tool calls without providing any benefit.
+    - If the response is missing, unconfirmed or replayed, follow [create recovery](references/lifecycle.md#recover-a-create). Keep the original request ID, key and parameters together.
 3. **Write code/data**:
-   - **Single file**: `delta-cli sandbox write <id> --source <filename>` — omit `--path` to write to the sandbox's working directory by default (`/workspace/{user_id}/{sandbox_id}/`; query it with `delta-cli sandbox working-directory <id>`). Pass only a local filename to `--source` (for example, `--source train.py`). **Do not** use shell-variable paths such as `"$WORKSPACE_ROOT/train.py"` or `$(pwd)/train.py`. With `--source`, the CLI reads the local file itself without shell expansion, making this the safest option. If you need a specific path, a relative `--path <relative-path>` is automatically prefixed with the working directory; absolute paths are used as given (the same rule applies to every sandbox-side path: the remote part of `write-multiple --entry`, `upload --target`, `pull --source`, and `run`/`run-bg --log-file`) (**avoid** paths such as `/workspace/<filename>` outside `{user_id}`, as they do not persist after `kill`). The returned `size` field is the actual number of bytes on disk (verified with stat), so you can check that the write is complete. For small configuration files (<20 lines), you may use `--data "..."`, but you must also pass `--path`. File paths and extensions depend on the runtime in the image.
+   - **Single file**: `delta-cli sandbox write <id> --source <filename>` — omit `--path` to write to the sandbox's working directory by default (`/workspace/{user_id}/{sandbox_id}/`; query it with `delta-cli sandbox working-directory <id>`). Pass only a local filename to `--source` (for example, `--source train.py`). **Do not** use shell-variable paths such as `"$WORKSPACE_ROOT/train.py"` or `$(pwd)/train.py`. With `--source`, the CLI reads the local file itself without shell expansion, making this the safest option. If you need a specific path, a relative `--path <relative-path>` is automatically prefixed with the working directory; absolute paths are used as given (the same rule applies to every sandbox-side path: the remote part of `write-multiple --entry`, `upload --target`, `pull --source`, and `run`/`run-bg --log-file`) (**avoid** paths such as `/workspace/<filename>` outside `{user_id}`, as they do not persist after `kill`). Check `size_verified` before relying on the reported byte count. For small configuration files (<20 lines), you may use `--data "..."`, but you must also pass `--path`. File paths and extensions depend on the runtime in the image.
    - **Write multiple files**: `sandbox write-multiple <id> --entry <remote-path>=<local-path> [--entry ...]` (remote path is on the left of `=`, local path on the right; bulk writes with `--data` are not supported)
    - **Upload a directory**: `sandbox upload <id> --source <local-directory> --target <sandbox-path>` — the CLI packages the local directory as tar.gz and uploads it using multipart/form-data; the server extracts it into the target directory. The response lists each file's path, size and mode. After upload, the CLI checks the local and remote file lists for integrity and warns about mismatched sizes, extra files and similar issues.
      - **Note**: `--source` is a **local directory path**; `--target` is the **target directory inside the sandbox**. The target directory is created if it does not exist.
      - Nested directories are supported, and empty directories are created too.
      - **Optional post-write check**: use `sandbox stat <id> --path <path>` to confirm that the file exists and its size is as expected. **Do not** use `sandbox ls` plus `sandbox read` to read the just-written file back to the host and compare it character by character; if there is no issue, no read-back is needed.
 4. **Run the command**:
-    - **Short task (expected to take ≤ 60 seconds)**: run synchronously with `delta-cli sandbox run <id> --command "<command>" --timeout <seconds>`. The command's stdout/stderr is passed to stdout over SSE as **raw `data:` frames, one at a time** (with no trailing envelope). Read `exit_code` / `log_file` / `execution_id` / `stdout_tail` / `stderr_tail` / `duration_seconds` from the `complete` frame. For automation, add `--format json` (or `--json-result`) so the CLI emits a single unified result envelope instead of making you stitch frames together yourself. After completion, the full `stdout` is written to the run-envelope log file (the `log_file` field); use `sandbox read` to read it in full or extract trailing JSON. **Do not** then call `sandbox logs`. You can customise the run-envelope log path with `--log-file <path>`; the default is `/workspace/{user_id}/sandbox_logs/delta-result-{sandbox_id}-{execution_id}.json` (use the server-returned `log_file` field as authoritative). A script written with `sandbox write` is in the working directory; run it using its full path, `<working-directory>/<filename>` (first query `sandbox working-directory <id>`). Build the command for the runtime in the image. Common examples (where `<wd>` is the working directory):
-     - Python: `python <wd>/train.py`
-     - Node.js: `node <wd>/app.js`
-     - Go: `go run <wd>/main.go`
-     - Shell: `bash <wd>/run.sh`
-    - **Long task (expected to take > 60 seconds, such as a model download, training, compilation or large-scale data processing)**: submit it in the background with `delta-cli sandbox run-bg <id> --command "<command>" --timeout <seconds> [--log-file <path>]`. Once you have the `execution_id`, retrieve the result with one of these commands:
-        - `delta-cli sandbox logs <id> --execution-id <execution_id> --stream` — follow the task in real time over SSE, passing raw `data:` frames through to stdout until the `complete` event (including `exit_code`/`log_file`), with no trailing envelope (`--stream` requires `--execution-id`).
-        - `delta-cli sandbox logs <id> --execution-id <execution_id>` — returns a snapshot envelope with `stdout_tail` (last 800 bytes), `stderr_tail` (last 200 bytes), `stdout_size`, `stderr_size`, `cursor`, `running`, `finished`, `exit_code` and (after completion) `log_file`. Treat it as complete when `finished=true`; read `log_file` for the full output. You may omit `--execution-id`; if omitted, the server queries by sandbox only and automatically uses ES because `sandbox_id`/`execution_id` were not both supplied, returning an **array** aggregated by execution ID.
-            Do not use synchronous `sandbox run` for long tasks.
-
-   **Recommended practice**: have the sandbox script print a standalone structured JSON object at the end of `stdout` (for example, `{"status":"ok", ...}`). On the SSE path, the CLI detects this trailing JSON and includes it as `result_summary` in the `complete` frame. **When the task ends, reuse the `result_summary` from the complete frame directly in `result.json`**; there is no need to scan `log_file` again with `sandbox read`. Only if `result_summary` is missing from the complete frame (no valid trailing JSON) should you read `sandbox read <id> --path <log_file>` and scan backwards as described in step 5, avoiding a request for the model to “read the whole log and summarise it”.
-5. **Create result.json** (prefer the SSE path: reuse `result_summary` from the complete frame; only read and parse `log_file` if it is missing):
-    - **Get the `log_file` path**: the SSE `complete` frame from `run` / `run-bg --wait` contains a `log_file` field (the CLI fills it in as a fallback); the `sandbox logs <id> --execution-id <eid>` snapshot also returns `log_file` once `finished=true`. Parse it as below only when you need to read it:
-      - `sandbox read` returns a CLI envelope `{"ok":true,"data":{"content":"..."}}`; the actual result JSON is in the `data.content` field.
-      - **Do not write the CLI envelope or the full, lengthy `stdout` verbatim to local `result.json`**; parse it and create a concise structured summary.
-      - **Recommended approach (to avoid heredoc quoting failures)**: first use the available shell to save the envelope to a temporary file, then use `python3` (or `python_repl`) to read that file and create `result.json`. **Do not** pipe the output of `delta-cli sandbox read` directly into an inline heredoc; combining a pipe and heredoc is very likely to fail due to shell escaping/quoting.
-        1. Save the envelope in the available shell (Bash syntax example):
-           ```bash
-           delta-cli sandbox read <sandbox_id> --path <log_file> > /tmp/_delta_result_envelope.json
-           ```
-        2. `python3` / `python_repl` creates `result.json`:
-           ```python
-           import json, os
-
-           env = json.load(open("/tmp/_delta_result_envelope.json", encoding="utf-8"))
-           raw = json.loads(env["data"]["content"])
-
-             # Reduce this to the minimal fields the user cares about, to avoid truncation in the host's read_file preview
-            concise = {
-                "exit_code": raw.get("exit_code"),
-                "finished": raw.get("finished"),
-                "summary": {},
-                "error": raw.get("error"),
-            }
-
-           # Prefer the standalone JSON object at the end of stdout as the summary
-           stdout = raw.get("stdout", "")
-           for line in reversed(stdout.strip().splitlines()):
-               s = line.strip()
-               if s.startswith("{") and s.endswith("}"):
-                   try:
-                       concise["summary"] = json.loads(s)
-                       break
-                   except Exception:
-                       pass
-
-           # Build result_summary as a one-line string and use it directly in the final RESULT: line
-           parts = [f"exit_code={concise['exit_code']}", f"finished={concise['finished']}"]
-           for key, value in concise["summary"].items():
-               # Avoid putting long text in result_summary
-               if isinstance(value, (str, int, float, bool)) and len(str(value)) < 200:
-                   parts.append(f"{key}={value}")
-           concise["result_summary"] = ", ".join(parts)
-
-           ws = os.environ.get("WORKSPACE_ROOT", ".")
-           with open(os.path.join(ws, "result.json"), "w", encoding="utf-8") as f:
-               json.dump(concise, f, indent=2, ensure_ascii=False)
-           print(concise["result_summary"])
-           ```
-        3. If `python3` is not available in the current environment, use `jq`, `node` or any JSON-capable tool to implement **the same logic**: 1) read `/tmp/_delta_result_envelope.json`; 2) unwrap the CLI envelope and get `data.content`; 3) parse the inner JSON; 4) extract the summary JSON from the end of `stdout`; 5) build `result_summary` and write `result.json`.
-      - If `stdout` is very large (training or download logs, etc.), do not put all of it in `result.json`; keep only key metrics and a preview.
-      - The complete raw output remains in the sandbox's `log_file` and can be retrieved again with `sandbox read` if needed.
-    - The purpose of writing a local copy is to let the host's deliverable check find an actual `.json` file. Since the check uses OR semantics, a `.json` file takes precedence over a `.cuda` file commitment mistakenly inferred from tokens such as `torch.cuda`.
-6. **Destroy the sandbox**: `delta-cli sandbox kill <id>` (if you need to save results, use `sandbox finish --results '{...}'` instead of kill; finish destroys the sandbox automatically)
+   - Use the short or long command from rule 7. Run scripts by their full path, for example `python <wd>/train.py` or `bash <wd>/run.sh`. Use `--log-file <path>` to request a specific log location. Prefer the returned `log_file` when available.
+   - For background polling and interrupted streams, [follow the original execution](references/lifecycle.md#recover-a-background-command). Never repeat a mutation just to get another log.
+5. **Create a local draft of `result.json`** in a fresh task output directory. Validate the CLI's `result_summary` against the [expected task result](#general-structured-output-convention).
+   - If the summary is missing or ambiguous, use `delta-cli sandbox read <id> --path <log_file>` when available. Check for a successful, untruncated response and parse the log JSON in `data.content`. Match `execution_id` and any `sandbox_id` to the original request. Apply the execution checks in rule 7.
+   - For scripts that print a final JSON object, check the last nonblank stdout line for the expected task fields. Ignore intermediate progress. If the outcome remains unclear, record the uncertainty and recovery IDs. Save only verified results and avoid overwriting unrelated files.
+6. **Save artifacts and release the sandbox**. [Verify each required download](references/lifecycle.md#verify-downloads) and recover any missing files before `sandbox kill <id>` or `sandbox finish <id>`. Check the [destroy receipt](references/lifecycle.md#confirm-destruction) and update the draft with any transfer, release or write-back problems.
 
 For the detailed steps, see [lifecycle.md](references/lifecycle.md).
 
@@ -384,10 +312,10 @@ After the command finishes, it is recommended to print a standalone line of **st
 - Training task: `{"status":"ok","epochs":10,"final_loss":0.12,"final_accuracy":0.94,"model_file":"<wd>/model.pt"}`
 - Data processing: `{"status":"ok","input_rows":10000,"output_rows":9876,"output_file":"<wd>/output.csv"}`
 
-This lets the skill extract the result into the `summary` field of `result.json` with the same code, then produce the `RESULT:` line.
+The CLI scans the last 50 stdout lines backwards and can pick a progress message as `result_summary`. For scripts you control, reserve `status=ok` for the final nonblank line and include the requested fields. Reject incomplete markers such as `done=false`, non-finite numbers and conflicting execution fields. Check the task's actual acceptance criteria even when exit is 0. For example, `cuda_available=false` can answer a capability check but cannot confirm a successful GPU training run.
 
 - **Do not** print redundant marker lines such as `FINAL_ANSWER: ...` to stdout; they may cause the Runner to mistake ordinary text for a result field.
-- Do **not** use schema-duplicate keys such as `final_answer` in `summary`. Use fields that describe the result, for example `generated_text`/`output`/`result` for inference, `final_loss`/`final_accuracy` for training, and `output_file`/`output_rows` for data processing.
+- Reserve `exit_code`, `finished`, `error`, `execution_id`, `sandbox_id`, `summary`, `result_summary` and `final_answer` for the host. Use fields that describe the result, for example `generated_text`/`output`/`result` for inference, `final_loss`/`final_accuracy` for training, and `output_file`/`output_rows` for data processing.
 
 ### General local `result.json` schema
 
@@ -405,13 +333,13 @@ Key fields:
 - `summary`: the structured result object printed by the command.
 - `result_summary`: a **one-line string** matching the final answer's `RESULT:` line, so the Runner can read it directly.
 - `error`: error information when the command fails; usually `null` on success.
-- **Do not include the full `stdout`**. The complete log remains in the sandbox's `log_file`.
+- Keep full stdout out of the summary. Save any required logs before release. Even the remote log can be truncated.
 
 ## Reading output and final-answer format
 
-1. **On the SSE path, the `complete` frame from `sandbox run` / `run-bg --wait` includes `result_summary`** (injected by the CLI when it detects trailing JSON) and `stdout` / `stderr` / `log_file` (filled in by the CLI as a fallback). Read `exit_code` / `log_file` / `execution_id` from the complete frame. On command failure, an `error.type: command_failed` envelope is appended after the complete frame (process exit code 8). The `log_file` path can also be obtained from a `sandbox logs <id> --execution-id <eid>` snapshot after `finished=true`.
-2. **Extract the summary**: prefer reusing `result_summary` from the complete frame directly. If it is missing, read the run-envelope log file with `sandbox read <id> --path <log_file>`, parse it and scan backwards through trailing stdout JSON to produce `result_summary` (see step 5 in “Full lifecycle”).
-   - The run-envelope log file contains the full `stdout`, `stderr`, `exit_code`, `finished`, `command` and `error`.
+1. Check the CLI outcome together with the SSE `complete` frame or JSON envelope. Only use the CLI `result_summary` after checking the matching execution and final task-specific fields. If only an error or partial record is available, preserve it for recovery.
+2. If a successful run lacks a summary, read the matching `log_file` when available and follow step 5 in “Full lifecycle”.
+   - Command logs can be incomplete. Check for truncation before relying on output.
 3. **Create a concise local `result.json`** (see step 5 in “Full lifecycle” and “General structured-output convention”). The local copy should contain only key fields and a summary, **not the full, lengthy `stdout`**.
 4. **The final answer must be a single line beginning with `RESULT:`.**
    - Prefer reusing the `result_summary` field in `result.json` directly:
@@ -433,7 +361,7 @@ Key fields:
    - Incorrect: `Summary: ... RESULT: ...`
    - Incorrect: adding extra sentences after `RESULT:`, such as `Let me know if you need anything else.`
 6. **Do not rely on `stdout`/`stderr` fields that may be truncated**; key conclusions must come from `summary` / `result_summary` in `result.json`.
-7. **Do not call any more tools after `sandbox kill` succeeds**. A kill response of `{ok:true}` means the task is finished; the **next turn's `final_response` must strictly follow rule 5 and begin with `RESULT:`**. Do not put any transition or progress report before `RESULT:`, including “Sandbox destroyed successfully”, “Full lifecycle complete”, “Task complete” or “Sandbox killed”; the Runner does not need these details, and they would push `RESULT:` later in `final_response`, risking the lost-result problem described in rule 5. Do not call any shell, `read_file` or `ls` tool again, and do not start with an internal monologue such as “Need final answer exactly...”.
+7. **Finalize the local result after reviewing transfers and cleanup**. Include missing or unverified deliverables. A pending destroy receipt still requires follow-up. If release or write-back failed or remains unresolved, update the local `result.json` and its summary with that outcome and the relevant IDs. Once the result is final, return the single `RESULT:` line from rule 5 without further tool calls.
 
 ## Host / Planner call guidance
 
@@ -448,13 +376,13 @@ This skill is designed to make the conclusion self-contained: when execution end
 | Error / symptom | Recovery action |
 |-------------|----------|
 | `error.type: not_found` | Check whether `sandbox_id` is correct and whether the sandbox has been killed |
-| `error.type: network` | Check `base_url` and network connectivity |
+| `error.type: network` | Check connectivity. For a create, destroy or command submission, first determine whether the original request took effect. |
 | `error.type: validation` | Check parameter formats and required flags. This also covers a file path used where a directory is required (or the reverse) and an invalid glob; `error.hint` names what to change |
 | `error.type: auth / permission` | Follow the permission-denied guidance in delta-shared |
-| `error.type: api` (5xx) | Server error; check the API service status |
-| `sandbox create` failed | Read `error.hint` — it states the cause and the next step (for example, the image was not cached on the target node, so the initial pull exceeded the readiness timeout: retry once, or pick a GPU type whose node already has the image). A failed create leaves no sandbox behind, so retrying is safe. `error.request_id` identifies the failure in the server log. On new servers `error.details` adds `stage`/`retryable`/`suggested_actions` (and nested hints such as `details.suggested_gpu_types`) for a machine-readable retry decision. |
+| `error.type: api` | Inspect `error.details` and any `data` receipt. A pending operation, partial write or unavailable log can produce exit 7 even with HTTP 200. |
+| `sandbox create` failed or outcome unknown | [Recover the original create](references/lifecycle.md#recover-a-create). Check the request ID, operation status, key, diagnostics and any replayed instance before deciding whether to retry. |
 | `sandbox create` rejected with `TIER_*` / `SUBACCOUNT_*` | Account/plan quota rejection — retrying the same request will not help. `TIER_GPU_TOTAL_EXCEEDED` / `TIER_GPU_MEM_TOTAL_EXCEEDED` / `TIER_CPU_TOTAL_EXCEEDED` / `TIER_MEMORY_TOTAL_EXCEEDED` / `TIER_CONCURRENCY_EXCEEDED` → stop or shrink an existing sandbox, or lower the request; `TIER_GPU_TYPE_NOT_ALLOWED` / `TIER_GPU_PROVIDER_NOT_ALLOWED` / `TIER_GPU_IMAGE_NOT_ALLOWED` → choose an allowed model/provider/image; `SUBACCOUNT_GPU_TYPE_DENIED` → run `delta-cli quota`, read `gpu_access.denied_gpu_types`, choose a model outside that blacklist **and pass `--gpu-type` explicitly** (the denylist overrides the allowlist, so a model listed in `allowed_gpu_types` may still be blocked); `TIER_GPU_DURATION_EXCEEDED` → trial time exhausted, upgrade required. |
 | `sandbox operation` reports not found | The `request_id` is wrong or the operation has aged out. Run `delta-cli sandbox operation` (no argument) to list recent operations; do not treat it as a missing sandbox. A failed ledger record carries a `diagnostics` summary (`error_code`/`stage`/`hint`) for quick triage. |
 | Command execution failed (`exit_code ≠ 0`) | Check stdout/stderr returned by `run` |
-| Command timed out | Increase `--timeout` or use `run-bg` |
+| Timeout, conflicting result or unavailable logs | [Recover the original command](references/lifecycle.md#recover-a-background-command). Avoid repeating commands with side effects. |
 | `error.type: internal` | Client-side internal error; check the delta-cli version or contact the maintainer |
