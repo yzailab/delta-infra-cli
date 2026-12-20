@@ -339,8 +339,13 @@ function writeConfig({ baseUrl, existing = null } = {}) {
     version: CONFIG_VERSION,
     base_url: baseUrl || DEFAULT_BASE_URL,
   };
+  // Preserve the legacy token field so the Go CLI can migrate non-JWT keys to
+  // `apikey` (or drop JWT tokens with a warning) on its next load.
   if (existing && existing.token) {
     config.token = existing.token;
+  }
+  if (existing && existing.apikey) {
+    config.apikey = existing.apikey;
   }
   fs.writeFileSync(path.join(CONFIG_DIR, "config.json"), JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
 }

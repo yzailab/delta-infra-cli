@@ -18,16 +18,14 @@ General guidance for AI agents using `delta-cli`. Core principles: **check, do n
    delta-cli auth status
    ```
 
-- If `auth status` reports `method: token` or `method: apikey`, a credential is configured locally; **run the requested command directly without logging in or initialising configuration again**.
+- If `auth status` reports `method: apikey`, a credential is configured locally; **run the requested command directly without logging in or initialising configuration again**.
 - `auth status` reads local configuration and environment overrides; it does not validate the credential with the remote server. If it reports `method: none`, follow “Complete configuration” below. If a requested command returns `error.type: auth` or `permission`, follow the matching recovery action below.
 
 ## Complete configuration
 
-If the server address or credentials are missing, **ask the user once**, then initialise with the flag that matches the credential type:
+If the server address or credentials are missing, **ask the user once**, then initialise with the API key flag:
 
 ```bash
-delta-cli config init --base-url <server-url> --token <token>
-# For an API key:
 delta-cli config init --base-url <server-url> --apikey <api-key>
 ```
 
@@ -35,16 +33,16 @@ Do not use interactive `config init` (without flags), as it may hang when stdin 
 
 ### Priority of information sources
 
-1. Environment variables: `DELTA_INFRA_BASE_URL`, `DELTA_INFRA_TOKEN`, `DELTA_INFRA_API_KEY`
-2. `base_url`, `token`, and `apikey` in `~/.delta-infra/config.json` (environment values override file values)
+1. Environment variables: `DELTA_INFRA_BASE_URL`, `DELTA_INFRA_API_KEY`
+2. `base_url` and `apikey` in `~/.delta-infra/config.json` (environment values override file values)
 3. Only `base_url` has a built-in default.
 4. If none of the above are available, **you must ask the user**; do not make anything up
 
 ### Runtime credentials
 
-The CLI sends the effective credential in the `Authorization: Bearer <credential>` header; an API key takes precedence over a token when both are configured. It adds `X-User-Uid` when it can parse a `uid` from the credential as an unverified JWT.
+The CLI sends the API key in the `Authorization: Bearer <apikey>` header. Identity is resolved server-side by the gateway from the API key; the CLI does not send `X-User-Uid`.
 
-Environment overrides apply per field. A stored API key can still take precedence over `DELTA_INFRA_TOKEN`. Check `delta-cli auth status` for the effective local method. Never print the credential. `config init` can retain an existing credential when its flag is omitted. `auth login` refuses to save credentials when the temporary base URL differs from the stored server. For temporary use, supply the matching environment credentials. For persistent changes, confirm the intended server first. A login status of `token_saved` or `apikey_saved` means the saved value may be shadowed by a higher-priority credential.
+Environment overrides apply per field. Check `delta-cli auth status` for the effective local method. Never print the credential. `config init` can retain an existing credential when its flag is omitted. `auth login` refuses to save credentials when the temporary base URL differs from the stored server. For temporary use, supply `DELTA_INFRA_API_KEY`. For persistent changes, confirm the intended server first. A login status of `apikey_saved` means the saved value may be shadowed by `DELTA_INFRA_API_KEY`. Legacy configs that stored an API key in `token` are migrated automatically; a stored JWT token is discarded on load (run `delta-cli auth login --apikey <api-key>` to authenticate with an API key).
 
 ## Querying user information and remaining credits
 
@@ -82,7 +80,7 @@ On a server without the endpoint the command fails with `error.type: not_found` 
 
 ## Security rules
 
-- **Never output credentials**: token and API key values must not appear in logs, messages or the terminal.
+- **Never output credentials**: API key values must not appear in logs, messages or the terminal.
 - **Never construct URLs or make HTTP requests yourself**: route all requests through `delta-cli`.
 - **Do not install the CLI proactively**: if the user says it is not installed, direct them to the README or `install.sh`; do not choose an installation method yourself.
 - **Confirm intent before write or delete operations**: tell the user what commands such as `sandbox kill`, `sandbox finish` and `sandbox write` will affect.
@@ -132,7 +130,7 @@ delta-cli upgrade
 
 | Error / symptom | Recovery action |
 |-------------|----------|
-| `error.type: auth` / `method: none` | Check the server address and local credential configuration. If no credential is configured or the server rejects it, ask the user once for a credential; use `--apikey` for an API key or `--token` for a bearer token, or set the matching `DELTA_INFRA_API_KEY` / `DELTA_INFRA_TOKEN` environment variable. An invalid, expired or unauthorised API key is reported as `error.type: auth` (with a hint to run `delta-cli auth login`) — do not treat it as a server failure or retry the same command unchanged. |
+| `error.type: auth` / `method: none` | Check the server address and local credential configuration. If no credential is configured or the server rejects it, ask the user once for a credential; use `--apikey` for an API key, or set `DELTA_INFRA_API_KEY`. An invalid, expired or unauthorised API key is reported as `error.type: auth` (with a hint to run `delta-cli auth login`) — do not treat it as a server failure or retry the same command unchanged. |
 | `error.type: permission` | Check whether the current credential has sufficient permissions; if needed, ask for a credential with the required permissions. |
 | `error.type: not_found` | Check `sandbox_id` / path. If the command was `delta-cli quota` / `quota --pool`, the server predates the hardware-quota endpoint — upgrade it, or fall back to `usage` (credits only) and the create rejection codes |
 | `error.type: network` | Check the server address and connectivity. A lost response may hide successful submission. Recover the original operation or execution before repeating a mutation. |

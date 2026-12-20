@@ -136,7 +136,7 @@ DELTA_CLI_ARCHIVE=/path/to/delta-cli-linux-amd64.tar.gz npm install -g @delta-in
 delta-cli config init
 ```
 
-默认网关为 `https://delta-infra-nacos.yangtzeailab.com`，已有配置会沿用原地址。交互式初始化会依次询问未提供的 Bearer Token 和 API Key，均可跳过并稍后用 `auth login` 配置。
+默认网关为 `https://delta-infra-nacos.yangtzeailab.com`，已有配置会沿用原地址。交互式初始化会询问未提供的 API Key，可跳过并稍后用 `auth login` 配置。
 
 自建部署请填写网关根地址。CLI 会追加 `/sandbox/api/v1`、`/science_tool` 或 `/infra`，请勿重复填写 API 路径。
 
@@ -144,11 +144,11 @@ delta-cli config init
 # 通过 flag
 delta-cli config init \
   --base-url https://your-gateway.example.com \
-  --token your-token
+  --apikey your-api-key
 
-# 通过环境变量（API Key 或 Token 二选一）
+# 通过环境变量
 export DELTA_INFRA_BASE_URL=https://your-gateway.example.com
-export DELTA_INFRA_API_KEY=your-api-key        # 或 DELTA_INFRA_TOKEN
+export DELTA_INFRA_API_KEY=your-api-key
 delta-cli config init
 ```
 
@@ -156,18 +156,15 @@ delta-cli config init
 
 ### 2. 认证
 
-支持 **API Key** 与 **Bearer Token** 两种凭据（API Key 优先）。
+仅支持 **API Key** 认证（Bearer Token 认证已移除）。
 
 **获取 API Key**：登录 Delta Agent Cloud **Web 控制台**，在 **API Keys** 页面生成一个 Key。
 
 ```bash
-# API Key（推荐）
+# 登录
 delta-cli auth login --apikey <your-api-key>
 
-# Token
-delta-cli auth login --token <your-token>
-
-# 交互式登录（可直接粘贴 Key/Token，CLI 会自动识别格式）
+# 交互式登录（直接粘贴 API Key）
 delta-cli auth login
 
 # 查看本地生效的认证方式
@@ -176,7 +173,7 @@ delta-cli auth status
 
 `auth status` 只检查本地配置。可用 `delta-cli quota` 只读验证当前网关和凭据是否能访问配额接口。
 
-环境变量按字段覆盖配置文件，再按 API Key 优先的顺序选用凭据。已有 API Key 时，单独设置 `DELTA_INFRA_TOKEN` 仍可能使用原 Key。`config init` 会持久化提供的值，同一地址下省略凭据可能保留旧值，切换地址时会清除旧服务器的凭据。临时网关地址与保存的地址不一致时，`auth login` 会拒绝写入。
+`DELTA_INFRA_API_KEY` 覆盖配置文件中的 `apikey`。`config init` 会持久化提供的值，同一地址下省略凭据可能保留旧值，切换地址时会清除旧服务器的凭据。临时网关地址与保存的地址不一致时，`auth login` 会拒绝写入。旧配置中保存在 `token` 字段的 API Key 会自动迁移到 `apikey`；JWT token 认证已不再支持，配置里的 JWT 会在加载时被丢弃，请运行 `delta-cli auth login --apikey <key>` 重新配置。
 
 ### 3. Sandbox 生命周期
 
@@ -252,13 +249,12 @@ delta-cli sandbox operation <request_id>
 
 | 命令 | 说明 |
 |------|------|
-| `delta-cli config init` | 初始化配置文件。已有 API Key 时，单独提供 \`--token\` 会保存 Token 并提示 API Key 仍优先 |
+| `delta-cli config init` | 初始化配置文件 |
 | `delta-cli config show` | 查看当前配置（敏感字段已脱敏） |
 | `delta-cli config set <key> <value>` | 修改配置项 |
-| `delta-cli config remove <key>` | 移除配置项（支持 `token`、`apikey`） |
-| `delta-cli auth login` | 交互式登录（自动识别 API Key / Token） |
-| `delta-cli auth login --apikey <key>` | API Key 认证（推荐） |
-| `delta-cli auth login --token <token>` | Token 认证 |
+| `delta-cli config remove <key>` | 移除配置项（支持 `apikey`） |
+| `delta-cli auth login` | 交互式登录（输入 API Key） |
+| `delta-cli auth login --apikey <key>` | API Key 认证 |
 | `delta-cli auth status` | 查看本地生效的认证方式，不请求服务器 |
 | `delta-cli upgrade` | 升级 CLI 和 AI Skills 到最新版本 |
 | `delta-cli upgrade --check` | 检查是否有可用更新 |
@@ -459,8 +455,8 @@ cp bin/delta-cli-windows-amd64.exe \
 #   在 Electron 界面中重新加载，或手动重启 sidecar 进程
 ```
 
-> **注意**：`delta-cli` 替换后，如果 `~/.delta-infra/config.json` 中已配置 token，则
-> Sandbox 和 Science Skills 可直接使用；否则需要先用 `auth login` 配置。
+> **注意**：`delta-cli` 替换后，如果 `~/.delta-infra/config.json` 中已配置 `apikey`（旧版 `token` 中的 API Key 会自动迁移），则
+> Sandbox 和 Science Skills 可直接使用；否则需要先用 `auth login --apikey` 配置。
 
 ## 构建与发布
 

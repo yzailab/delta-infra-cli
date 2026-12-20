@@ -186,9 +186,9 @@ natural-language routing or parameter construction.
 - After the CLI's first failure, return a short summary of the original error. If the user
   explicitly asks for troubleshooting, you may run read-only `delta-cli auth status`,
   `delta-cli config show` or `delta-cli ... --help`. Do not log in, change configuration or
-  environment variables, fabricate a UID, token or API key, or retry with a changed operation,
+  environment variables, fabricate a user ID or API key, or retry with a changed operation,
   parameters or call chain.
-- Treat `X-User-Uid`, login, quota and permission errors as terminal authentication errors; relay
+- Treat authentication, login, quota and permission errors as terminal authentication errors; relay
   only the original error and login guidance. The Skill must never log in, inspect credentials,
   guess a user identifier or try to bypass quota.
 - Run heavy calls serially. A client timeout does not mean the remote computation was cancelled.

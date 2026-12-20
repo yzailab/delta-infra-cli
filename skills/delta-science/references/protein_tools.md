@@ -252,9 +252,9 @@ diagnostics require it, or a reference is inconsistent with the live catalog.
 - After a failed CLI call, return a short summary of the raw error. When the user
   explicitly asks for troubleshooting, run read-only `delta-cli auth status`,
   `delta-cli config show` or `delta-cli ... --help`; never log in yourself, modify
-  config or environment variables, forge a UID, token or API key, or retry by
+  config or environment variables, forge a user ID or API key, or retry by
   changing the endpoint, parameters or call chain.
-- `X-User-Uid`, login, quota or permission errors are terminal authentication errors;
+- Authentication, login, quota or permission errors are terminal authentication errors;
   forward only the raw error and the login hint. The Skill never logs in by itself,
   checks credentials, guesses user identity, or attempts to circumvent quota.
 - Heavy calls run serially. A client timeout does not mean the remote computation was
