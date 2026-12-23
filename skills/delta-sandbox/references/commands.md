@@ -18,12 +18,24 @@
 | Command | Description |
 |------|------|
 | `sandbox create --image-name <image-name> [--idempotency-key <key>] [--cpu N] [--memory XGi] [--gpu N] [--gpu-mem N] [--gpu-type <model>] [--max-life M] [--ready-timeout N] [--shared-workspace=false] [--no-auto-cleanup]` | Save one key per logical create. Use `data.sandbox_id` after confirmation. For a replay, verify the original instance with `sandbox status`. For pending, uncertain or lost responses, [check the operation first](lifecycle.md#recover-a-create). |
+| `sandbox create --private-image-id <private-image-id> [--idempotency-key <key>] [--cpu N] [--memory XGi] [--gpu N] [--gpu-mem N] [--gpu-type <model>] [--max-life M] [--ready-timeout N] [--shared-workspace=false] [--no-auto-cleanup]` | Create a new independent sandbox from an owned `ready` private image through the dedicated endpoint. Mutually exclusive with `--image-name`/`--image`; older servers fail explicitly instead of falling back to a default image. Resources, lifecycle and identity are newly allocated. |
 | `sandbox connect <id>` | Connect to an existing sandbox. |
 | `sandbox status <id>` | Check sandbox status (running / done). |
 | `sandbox finish <id> [--results '<json-object>'] [--no-wait]` | Submit results and request destruction. Pull required files first. Check `writeback_status` separately when present. |
 | `sandbox kill <id> [--no-wait]` | Request destruction. Both destroy commands can return pending with `ok=true`. [Check the receipt](lifecycle.md#confirm-destruction) before concluding cleanup. |
 | `sandbox operation [request_id] [--sandbox-id <id>] [--operation create\|destroy] [--limit N]` | With a request ID, read `data.status` and any `data.result` or `data.diagnostics`. Without an ID, list recent `data.operations` using the filters. A missing record does not establish whether the sandbox exists. |
 | `sandbox extend <id> [--max-life N]` | Query or extend the max lifetime of a running sandbox (N in minutes; **extension only** — the new lifetime must exceed the elapsed minutes and be ≤10080, and it must push the expiry later, otherwise the server rejects it with `422`; sandboxes with `--no-auto-cleanup` need no renewal; omit `--max-life` to query the current lifecycle). `status` also reports the lifecycle summary under `data.lifecycle`. |
+
+## Private images
+
+| Command | Description |
+|------|------|
+| `sandbox image save <sandbox-id> --name <name> [--description <text>] [--idempotency-key <key>] [--wait] [--timeout <seconds>]` | Save a running supported (private-compute) source sandbox's root filesystem as a new immutable private image version. The source sandbox must be created with `--shared-workspace=false`. Saving the same `--name` again creates a new version. Without `--wait`, the command only confirms the request was accepted (usually `status=creating`); poll `sandbox image get` for the final result. With `--wait`, it polls until `ready`, fails on `failed`/`deleted`/timeout, and keeps polling on `failed_cleanup` until timeout (check `image get` afterwards). Returns `private_image_id`. |
+| `sandbox image list` | List the caller's own non-deleted private image versions with `name`, `description`, `version`, `status`, `size_bytes`, timestamps and a `quota` summary (`versions_used/limit`, `active_saves/concurrent_limit`, single/total limits and usage, `allowed`, `unlimited`). Private images are disabled by default (`allowed=false`) until an admin grants the user or enables the user's tier; a user-level grant takes precedence over the tier. Names are labels only; scripts must use `private_image_id`. |
+| `sandbox image get <private-image-id>` | Get one owned private image version. Status values: `pending`, `creating`, `verifying`, `ready`, `failed`, `failed_cleanup`, `deleting`, `deleted`. Read `error_code` / `error_message` on failure; `failed_cleanup` means failure with resource cleanup still retrying. |
+| `sandbox image delete <private-image-id>` | Delete an owned version. Rejects active source creating states with `PRIVATE_IMAGE_BUSY`; rejects versions referenced by an active sandbox with `PRIVATE_IMAGE_IN_USE`; removes the snapshot + image registry artifact and returns quota only after all confirmed. Repeat delete is idempotent after `deleted`; delete remains available when snapshot access is denied. |
+
+Only `ready` versions can create sandboxes. User-facing responses intentionally omit internal snapshot/registry details (`snapshot_id`, `image_ref`, `manifest_digest`). `PRIVATE_IMAGE_DISABLED` means the global private-image feature is off; `PRIVATE_IMAGES_DISABLED` means the account lacks permission (default deny, user override false, or tier not enabled). Other quota/state codes include `PRIVATE_IMAGE_VERSION_LIMIT`, `PRIVATE_IMAGE_CONCURRENT_LIMIT`, `PRIVATE_IMAGE_SIZE_EXCEEDED`, `PRIVATE_IMAGE_TOTAL_LIMIT_EXCEEDED`, `PRIVATE_IMAGE_QUOTA_UNAVAILABLE`; `unlimited=true` means limit fields are `null`.
 
 ## Command execution
 

@@ -22,6 +22,18 @@
 > - Always release the task's sandbox explicitly when done. `sandbox status` includes expiration and termination information when available.
 > - `--no-auto-cleanup` disables both the platform TTL and the server-side cleanup, so `expires_at`/`remaining` are null.
 
+## Private images (filesystem snapshots)
+
+1. Check permission first: private images are disabled by default. `delta-cli quota` (`data.private_images.allowed`) or `sandbox image list` (`data.quota.allowed`) must be `true`; an admin can grant the user (user override takes precedence over tier) or enable the user's tier. Admin role does not bypass access control.
+2. Create the source sandbox with `--shared-workspace=false` (required for saving), configure dependencies, then save:
+   `delta-cli sandbox image save <sandbox_id> --name <name> [--description <text>] --wait --idempotency-key <save-key>`.
+   Without `--wait`, `save` only returns the accepted state (usually `creating`) and does not confirm final success.
+3. Wait for `status=ready` (use `--wait` or poll `sandbox image get <private_image_id>`). `creating/verifying` cannot be used; `failed` reports `error_code/error_message`; `failed_cleanup` means failure with cleanup still retrying (the CLI `--wait` keeps polling until timeout). Keep the immutable `private_image_id` returned by the save.
+4. Create any number of new sandboxes with `delta-cli sandbox create --private-image-id <private_image_id> ...`. Each is a new instance with new resources/lifecycle/identity; the source sandbox remains running until you release it.
+5. Snapshot captures the root filesystem only (no processes, memory, GPU memory or connections). Deleting/creating from a version does not modify the version.
+6. Before deleting a version, stop/finish all sandboxes created from it; otherwise delete returns `PRIVATE_IMAGE_IN_USE`. A version still saving returns `PRIVATE_IMAGE_BUSY`. Delete is idempotent once `deleted` and remains available when snapshot access is denied.
+7. Quota limits (versions, single/total storage, concurrent saves) and resources depend on the user's tier; check `sandbox image list` `quota` or `delta-cli quota` `private_images` (`unlimited=true` means limit fields are `null`). `PRIVATE_IMAGE_DISABLED` means global feature off; `PRIVATE_IMAGES_DISABLED` means the account lacks permission.
+
 ## Recover a create
 
 - Save the request parameters and key. A new CLI process generates a different automatic key. Use `error.details.idempotency_key` when available to recover an automatic key. Treat `error.details.error_code=IdempotencyConflict` separately. Its request ID belongs to a different payload, even if that operation succeeded. Check the parameters and never use that operation's sandbox as this request's result.

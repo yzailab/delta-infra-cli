@@ -186,6 +186,41 @@ delta-cli sandbox recommend --cpu 2 --memory 8Gi --gpu 0
 
 新服务端在零卡请求下只推荐可见、支持纯 CPU 且满足最低 CPU 和内存要求的镜像，无匹配时新版 CLI 退出 7，`error.details.error_code` 为 `NO_IMAGE_FOUND`。旧服务端可能推荐仅支持 GPU 的镜像，请通过目录核对。旧 CLI 可能仅显示错误消息和提示。以下是 GPU 任务示例。
 
+### 私有镜像（镜像快照）
+
+可以把已配置好依赖的沙箱根盘保存为自己的不可变私有镜像版本，再创建新的独立沙箱：
+
+```bash
+# 1. 创建源沙箱（首期要求关闭共享工作区）
+delta-cli sandbox create --image-name "PyTorch CUDA13 (GPU)" --cpu 2 --memory 8Gi --gpu 1 --shared-workspace=false --max-life 120
+
+# 2. 保存为私有镜像并等待 ready（同名再次保存会产生新版本）
+delta-cli sandbox image save "$SID" --name torch-dev --description "PyTorch 2.4 + CUDA 12.4" --wait --timeout 900
+
+# 3. 查看自己的私有镜像
+delta-cli sandbox image list
+delta-cli sandbox image get "$PRIVATE_IMAGE_ID"
+
+# 4. 用该版本创建新沙箱（每次新建独立实例，重新分配资源与生命周期）
+delta-cli sandbox create --private-image-id "$PRIVATE_IMAGE_ID" --cpu 2 --memory 8Gi --gpu 1 --shared-workspace=false
+
+# 5. 无活跃沙箱使用时可删除版本
+delta-cli sandbox image delete "$PRIVATE_IMAGE_ID"
+```
+
+说明：
+- `--private-image-id` 与 `--image-name`/`--image` 互斥；`private_image_id` 不可变，名称只用于人识别，脚本应保存 ID。
+- 只保存支持的私有算力源沙箱根盘文件系统，不保存进程/内存/显存/连接；源沙箱需 `--shared-workspace=false` 且通过隔离检查。
+- 只有状态 `ready` 的版本可用于创建；保存中或准备中的版本不能删除（`PRIVATE_IMAGE_BUSY`）。
+- 删除前先释放使用该版本的沙箱，否则返回 `PRIVATE_IMAGE_IN_USE`。
+- 私有镜像默认关闭（所有 tier `allow_private_images=false`）。管理员可按用户授权（`PUT /api/admin/private-images/users/{user_id}/permission`）或按 tier 开启 `allow_private_images`；用户级授权优先于 tier，管理员角色也只是资源不限，访问仍默认拒绝。
+- 私有镜像配额（版本数、单版本/账号总量、并发保存、tier 资源配置）受服务端限制；`delta-cli quota` 的 `private_images` 字段可查看（`allowed` 表示当前账号是否获授权；`unlimited=true` 时上限字段为 `null`）。
+- `save` 不带 `--wait` 只表示请求已受理（通常返回 `creating`），不代表最终保存成功；需用 `sandbox image get` 轮询到 `ready` 或 `failed`。
+- `save --wait` 等待最终状态：`ready` 成功；`failed`/`deleted` 返回错误；`failed_cleanup` 仍会继续轮询直到 `--timeout`（超时后需 `image get` 确认，后台任务可能仍在清理）。
+- 错误码区分：`PRIVATE_IMAGE_DISABLED` 表示全局私有镜像功能关闭；`PRIVATE_IMAGES_DISABLED` 表示当前账号无权限（默认拒绝、用户被禁止或 tier 未开启）。
+- 外部响应只暴露 `private_image_id` 等用户字段，不暴露内部快照 ID、仓库引用或 digest。
+
+
 ```bash
 # 创建带 GPU 的 sandbox（--max-life 默认 30 分钟，长任务请调高）
 # ⚠️ 生命周期计时（详见 skills/delta-sandbox/references/lifecycle.md）：
@@ -261,7 +296,7 @@ delta-cli sandbox operation <request_id>
 | `delta-cli upgrade --cli-only` | 只升级 CLI 二进制 |
 | `delta-cli upgrade --skills-only` | 只升级 AI Skills |
 | `delta-cli usage` | 查看当前用户信息和剩余 credits（仅积分，不含硬件配额） |
-| `delta-cli quota` | 查看账号硬件配额：GPU/显存/CPU/内存/并发的上限、已用、剩余，GPU 试用时长，以及是否允许 GPU 和 provider/型号/镜像白名单（`null`=不限，`0`=零额度） |
+| `delta-cli quota` | 查看账号硬件配额：GPU/显存/CPU/内存/并发的上限、已用、剩余，GPU 试用时长，以及是否允许 GPU 和 provider/型号/镜像白名单（`null`=不限，`0`=零额度）。另含 `private_images` 私有镜像配额：版本数/并发保存、单版本上限、账号总量、已用/预占、`allowed` 权限开关及 `unlimited`（`true` 时上限字段为 `null`） |
 | `delta-cli quota --pool` | 主账号查看子账号硬件额度池：池子、已分配、剩余可分配（子账号调用返回其继承的生效值） |
 | `delta-cli --version` | 显示版本 |
 
@@ -275,9 +310,13 @@ delta-cli sandbox operation <request_id>
 |------|------|
 | `delta-cli sandbox list` | 列出当前用户的 sandbox 实例（新服务端默认返回摘要字段 `sandbox_id`/`status`/`image`；需要完整字段请用 `sandbox status <id>`） |
 | `delta-cli sandbox resources` | 按算力来源（`compute_sources[].source`：私有/第三方）查看平台当前库存（GPU/显存/核心）；这是平台库存而非账号剩余配额——账号额度请用 `delta-cli quota` |
+| `delta-cli sandbox image save <sid> --name <名称> [--description <描述>] [--idempotency-key <key>] [--wait] [--timeout <秒>]` | 把运行中的源沙箱根盘保存为不可变私有镜像版本；**源沙箱需 `--shared-workspace=false`**。同名再次保存产生新版本。不带 `--wait` 仅返回已受理（通常 `creating`），需用 `image get` 轮询最终状态；`--wait` 等待 `ready`，对 `failed`/`deleted` 返回错误，`failed_cleanup` 会继续轮询到超时。`--idempotency-key` 重试复用同一保存。返回 `private_image_id`、`name`、`version`、`status` 等 |
+| `delta-cli sandbox image list` | 列出当前用户自己的私有镜像（含 `description`、`version`、`status`、`size_bytes` 及 `quota` 配额摘要；不含已删除版本；仅返回本人的版本） |
+| `delta-cli sandbox image get <private_image_id>` | 查看私有镜像详情/状态（`pending`/`creating`/`verifying`/`ready`/`failed`/`failed_cleanup`/`deleting`/`deleted`）；`failed` 带 `error_code`/`error_message`，`failed_cleanup` 表示失败且后台仍在重试资源清理 |
+| `delta-cli sandbox image delete <private_image_id>` | 删除私有镜像版本；被活跃沙箱使用时返回 `PRIVATE_IMAGE_IN_USE`，保存中返回 `PRIVATE_IMAGE_BUSY`；成功清理快照与镜像仓库制品并归还配额 |
 | `delta-cli sandbox images [--cpu-only]` | 指定 `--cpu-only` 时仅列出 `supports_cpu_only=true` 的镜像。省略过滤条件查看可用镜像列表（每条含 `image_name`/`tags`/`description`/`supports_shared_workspace`；新服务端还可选含 `source`（恒有，private/third_party）/`provider_label`/`compatible_gpu_types`——后者可用于选择计划内允许的 `--gpu-type`。`supports_shared_workspace=true` 表示该算力来源可开共享工作区，可与 `--shared-workspace` 搭配；实际播种/写回由平台创建时探测镜像内 rclone 决定） |
 | `delta-cli sandbox recommend --cpu N --memory XGi [--gpu N] [--gpu-mem N]` | 资源推荐可包含 `source`、`gpu_type`、`provider_label`。`estimated_price_per_hour` 可能为 null，有积分报价时应同时读取 `credits` 和 `price_unit`。 |
-| `delta-cli sandbox create --image-name <镜像名> [--cpu N --memory XGi --gpu N] [--gpu-type <型号>] [--gpu-mem N] [--max-life M] [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | 创建 sandbox 容器，`--gpu` 默认 0（`--image` 为旧别名；**`--idempotency-key`**：网络重试时用同一个键会回放原 sandbox 而不会重复创建，同键换参数会被拒绝；响应含 `request_id`/`operation_status`/`replayed`；`--no-auto-cleanup` 同时关闭平台 TTL 与服务端 cleanup，仅显式 kill/finish 可销毁；`--shared-workspace` 默认 true：启用共享工作区（播种/写回由平台创建时探测镜像内 rclone 决定，镜像无 rclone 时跳过、数据不跨沙箱持久）；false 跳过播种/写回，适合快速任务；`--ready-timeout` 对全部算力生效（默认 600，范围 10-1800），冷节点首次拉大镜像时调高可避免 `error_code=SandboxReadyTimeout`，与 `--max-life`（存活时长）无关。`--shm-size` / `--devices` 已随服务端 shmSize/devices 下线移除） |
+| `delta-cli sandbox create [--image-name <镜像名> \| --private-image-id <私有镜像ID>] [--cpu N --memory XGi --gpu N] [--gpu-type <型号>] [--gpu-mem N] [--max-life M] [--idempotency-key <key>] [--ready-timeout S] [--no-auto-cleanup] [--shared-workspace=true\|false]` | 创建 sandbox 容器，`--gpu` 默认 0（`--image` 为旧别名；**`--idempotency-key`**：网络重试时用同一个键会回放原 sandbox 而不会重复创建，同键换参数会被拒绝；响应含 `request_id`/`operation_status`/`replayed`；`--no-auto-cleanup` 同时关闭平台 TTL 与服务端 cleanup，仅显式 kill/finish 可销毁；`--shared-workspace` 默认 true：启用共享工作区（播种/写回由平台创建时探测镜像内 rclone 决定，镜像无 rclone 时跳过、数据不跨沙箱持久）；false 跳过播种/写回，适合快速任务；`--ready-timeout` 对全部算力生效（默认 600，范围 10-1800），冷节点首次拉大镜像时调高可避免 `error_code=SandboxReadyTimeout`，与 `--max-life`（存活时长）无关。`--shm-size` / `--devices` 已随服务端 shmSize/devices 下线移除；`--private-image-id` 使用不可变私有镜像版本创建新实例，与 `--image-name`/`--image` 互斥，走专用接口，旧服务端不支持时明确报错而非回退默认镜像） |
 | `delta-cli sandbox extend <id> --max-life N` | **动态延长运行中** sandbox 的 max-life（N 必须大于已存活时长且 ≤10080；新的到期时间必须晚于当前到期时间——**只能延长，不能缩短**；提前回收用 `kill`/`finish`；`--no-auto-cleanup` 沙箱无需续期）；不带 `--max-life` 时查询当前生命周期（已存活/剩余/到期时间）；`status` 输出含 `data.lifecycle` 生命周期摘要（已存活/剩余/到期；生命周期接口不可用时省略） |
 | `delta-cli sandbox connect <id>` | 连接 sandbox |
 | `delta-cli sandbox status <id>` | 查看 sandbox 状态；返回 `expires_at` / `reclaim_source`，已结束的沙箱仍可查询并带 `termination_reason` / `termination_remark` / `terminated_at`（如 `max_life_exceeded` / `platform_expired`（平台按 expires 回收）/ `platform_failed`（Pod 失败）/ `platform_terminated`（其它远端终止）/ `platform_gone`（远端对象已不存在）/ `user_killed` / `user_finished`；底层 k8s reason 见 `termination_remark`） |
